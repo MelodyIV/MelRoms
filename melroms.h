@@ -114,6 +114,7 @@ struct Track {
     std::string thumbnail;
     std::string uploader;
     std::string source;
+    bool play_after_download = false;
     bool is_youtube() const { return source == "youtube"; }
     bool has_metadata() const { return !title.empty(); }
 };
@@ -541,7 +542,7 @@ public:
     bool handle_event(const SDL_Event& e, int win_w, int win_h);
     bool running() const;
     void refresh_library();
-    void queue_track(Track t);
+    void queue_track(Track t, bool play_immediately = false);
     struct Impl;
 private:
     std::unique_ptr<Impl> impl_;

@@ -946,8 +946,13 @@ void App::update(double dt) {
             if (!dl_queue_ready_.empty()) ready.swap(dl_queue_ready_);
         }
         for (auto& tr : ready) {
+            bool play_immediately = tr.play_after_download;
+            tr.play_after_download = false;
             add_downloaded_to_library(tr);
-            if (current_track.empty()) {
+            if (play_immediately) {
+                std::cerr << "[DLQ] play after download: " << tr.title << "\n";
+                play_file(tr, -1, false);
+            } else if (current_track.empty()) {
                 std::cerr << "[DLQ] autoplay: " << tr.title << "\n";
                 play_file(tr, -1, false);
             } else {
@@ -3407,8 +3412,8 @@ void App::handle_events() {
                         if (dbl) {
                             Track& clicked = files[idx];
                             if (clicked.is_youtube()) {
-                                std::cerr << "[UX] double-click YT row -> queue download\n";
-                                if (playlist_dl) playlist_dl->queue_track(clicked);
+                                std::cerr << "[UX] double-click YT row -> download and play\n";
+                                if (playlist_dl) playlist_dl->queue_track(clicked, true);
                                 if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
                             } else {
                                 play_file(clicked, idx, true);

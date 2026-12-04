@@ -201,11 +201,12 @@ void PlaylistDownloader::cancel_download() {
 #endif
 }
 
-void PlaylistDownloader::queue_track(Track t) {
+void PlaylistDownloader::queue_track(Track t, bool play_immediately) {
     if (t.url.empty() && !t.id.empty())
         t.url = "https://www.youtube.com/watch?v=" + t.id;
     if (t.url.empty()) return;
 
+    t.play_after_download = play_immediately;
     open();
 
     {
@@ -219,7 +220,7 @@ void PlaylistDownloader::queue_track(Track t) {
         track_worker_ = std::thread(&PlaylistDownloader::track_worker_loop, this);
     }
 
-    impl_->toast = "Queued for download";
+    impl_->toast = play_immediately ? "Downloading to play" : "Queued for download";
     impl_->toast_until = now_seconds() + 2.0;
     if (app_) app_->needs_redraw = true;
 }
