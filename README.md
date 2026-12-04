@@ -2,8 +2,8 @@
 My MelRoms Music Player, ready for daily usage.
 
 Features - YouTube Search & Download * YT-DLP + ffmpeg.     
-Lyric Displaying, Editing, Tagging and Searching       
-Video & Audio playback
+Lyric Displaying, Editing, Tagging and Searching.     
+Video & Audio playback.
 Detailed discord RPC showing current lyric or file count, song duration, title, artist, etc.
 DSP menu to configure your sound to your liking, or keep it raw.
 Artist and File list on the left and center main parts of the player.
