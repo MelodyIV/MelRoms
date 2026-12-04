@@ -1,0 +1,2694 @@
+#include "melroms.h"
+#include <nlohmann/json.hpp>
+using json = nlohmann::json;
+
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+  #include <shellapi.h>
+#endif
+
+#include <taglib/fileref.h>
+#include <taglib/tag.h>
+#include <taglib/tstring.h>
+#include <taglib/tpropertymap.h>
+#include <taglib/mpegfile.h>
+#include <taglib/id3v2tag.h>
+#include <taglib/attachedpictureframe.h>
+#include <taglib/flacfile.h>
+#include <taglib/flacpicture.h>
+#include <taglib/mp4file.h>
+#include <taglib/mp4tag.h>
+#include <taglib/mp4coverart.h>
+#include <taglib/vorbisfile.h>
+#include <taglib/xiphcomment.h>
+#include <taglib/id3v2frame.h>
+#include <taglib/textidentificationframe.h>
+#include <taglib/popularimeterframe.h>
+#include <taglib/commentsframe.h>
+#include <taglib/unsynchronizedlyricsframe.h>
+
+
+
+
+#ifdef _WIN32
+static std::wstring u8_to_w_(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+#endif
+
+static fs::path U8P_(const std::string& s) {
+#ifdef _WIN32
+    return fs::path(u8_to_w_(s));
+#else
+    return fs::path(s);
+#endif
+}
+
+
+
+
+namespace {
+
+const std::vector<std::string> LYRICS_SECTION_TAGS = {
+    "Intro", "Verse", "Pre-Chorus", "Chorus", "Refrain", "Bridge",
+    "Instrumental", "Solo", "Breakdown", "Build", "Drop", "Outro",
+    "Spoken", "Ad-lib"
+};
+
+std::string url_encode(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 3);
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += (char)c;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+static std::string normalize_newlines(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        char c = in[i];
+        if (c == '\r') {
+            if (i + 1 < in.size() && in[i + 1] == '\n') continue;
+            out += '\n';
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+#ifdef _WIN32
+static void clipboard_set_text(const std::string& text) {
+    if (!OpenClipboard(nullptr)) return;
+    EmptyClipboard();
+    int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (n + 1) * sizeof(wchar_t));
+    if (h) {
+        wchar_t* p = (wchar_t*)GlobalLock(h);
+        MultiByteToWideChar(CP_UTF8, 0, text.c_str(), (int)text.size(), p, n);
+        p[n] = 0;
+        GlobalUnlock(h);
+        SetClipboardData(CF_UNICODETEXT, h);
+    }
+    CloseClipboard();
+}
+#else
+static void clipboard_set_text(const std::string&) {}
+#endif
+
+static void open_url_in_browser(const std::string& url) {
+#ifdef _WIN32
+    ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOW);
+#else
+    (void)url;
+#endif
+}
+
+static bool has_selection_(const std::string&, int cursor, int anchor) {
+    return anchor >= 0 && anchor != cursor;
+}
+static int sel_start_(int cursor, int anchor) {
+    if (anchor < 0 || anchor == cursor) return -1;
+    return std::min(cursor, anchor);
+}
+static int sel_end_(int cursor, int anchor) {
+    if (anchor < 0 || anchor == cursor) return -1;
+    return std::max(cursor, anchor);
+}
+
+static int utf8_next_offset_(const std::string& text, int offset) {
+    if (offset < 0 || offset >= (int)text.size()) return (int)text.size();
+    unsigned char lead = (unsigned char)text[offset];
+    int bytes = (lead & 0xF8) == 0xF0 ? 4
+              : (lead & 0xF0) == 0xE0 ? 3
+              : (lead & 0xE0) == 0xC0 ? 2 : 1;
+    return std::min((int)text.size(), offset + bytes);
+}
+
+static int utf8_prev_offset_(const std::string& text, int offset) {
+    int i = std::clamp(offset, 0, (int)text.size());
+    if (i == 0) return 0;
+    --i;
+    while (i > 0 && ((unsigned char)text[i] & 0xC0) == 0x80) --i;
+    return i;
+}
+
+static int utf8_byte_offset_(const std::string& text, int column) {
+    int offset = 0;
+    while (column-- > 0 && offset < (int)text.size() && text[offset] != '\n')
+        offset = utf8_next_offset_(text, offset);
+    return offset;
+}
+
+static void cursor_to_linecol_(const std::string& buf, int cursor,
+                               int& line, int& col) {
+    line = 0; col = 0;
+    int n = std::min((int)buf.size(), std::max(0, cursor));
+    for (int i = 0; i < n;) {
+        if (buf[i] == '\n') { line++; col = 0; i++; }
+        else { col++; i = utf8_next_offset_(buf, i); }
+    }
+}
+static int linecol_to_cursor_(const std::string& buf, int line, int col) {
+    if (line < 0) return 0;
+    int cur_line = 0, idx = 0;
+    int n = (int)buf.size();
+    while (idx < n && cur_line < line) {
+        if (buf[idx] == '\n') cur_line++;
+        idx++;
+    }
+    if (col < 0) col = 0;
+    while (col-- > 0 && idx < n && buf[idx] != '\n')
+        idx = utf8_next_offset_(buf, idx);
+    return idx;
+}
+
+static std::string get_line_text_(const std::string& buf, int line) {
+    if (line < 0) return "";
+    int s = linecol_to_cursor_(buf, line, 0);
+    int e = linecol_to_cursor_(buf, line, 99999);
+    if (e <= s) return "";
+    return buf.substr(s, e - s);
+}
+
+static int x_to_col_(const std::string& line, int rel_x,
+                     int size = 12, bool bold = false) {
+    if (line.empty() || rel_x <= 0) return 0;
+    int prev_w = 0, column = 0;
+    for (int i = 0; i < (int)line.size(); column++) {
+        i = utf8_next_offset_(line, i);
+        int w = 0, h = 0;
+        g_fonts.measure(line.substr(0, i), size, bold, w, h);
+        if (w >= rel_x) {
+            if ((rel_x - prev_w) < (w - rel_x)) return column;
+            return column + 1;
+        }
+        prev_w = w;
+    }
+    return column;
+}
+
+static SDL_Rect centered_panel_(int w, int h, int max_w, int max_h, int margin = 16) {
+    int panel_w = std::max(1, std::min(max_w, w - margin * 2));
+    int panel_h = std::max(1, std::min(max_h, h - margin * 2));
+    return {(w - panel_w) / 2, (h - panel_h) / 2, panel_w, panel_h};
+}
+
+
+static std::string strip_melroms_markers_(const std::string& content) {
+    std::istringstream ss(content);
+    std::string line, out;
+    bool first = true;
+    while (std::getline(ss, line)) {
+        std::string t = trim(line);
+        if (t.rfind("[melroms-", 0) == 0) continue;
+        if (!first) out += "\n";
+        out += line;
+        first = false;
+    }
+    return out;
+}
+
+
+static std::string norm_path_for_hash_(const std::string& p) {
+    std::string out;
+    out.reserve(p.size());
+    for (char c : p) {
+        if (c == '\\') c = '/';
+        c = (char)std::tolower((unsigned char)c);
+        out += c;
+    }
+    return out;
+}
+
+static std::string track_hash_str_(const std::string& path) {
+    uint64_t h = fnv1a_hash(norm_path_for_hash_(path));
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+    return buf;
+}
+
+static std::string lyrics_track_stem_(const std::string& path) {
+    if (path.find("://") != std::string::npos)
+        return "online-" + track_hash_str_(path);
+    std::string base = basename_no_ext(path);
+    for (char& c : base) {
+        if (c == '<' || c == '>' || c == ':' || c == '"' ||
+            c == '/' || c == '\\' || c == '|' || c == '?' || c == '*')
+            c = '_';
+    }
+    while (!base.empty() && (base.back() == '.' || base.back() == ' '))
+        base.pop_back();
+    return base.empty() ? track_hash_str_(path) : base;
+}
+
+}
+
+
+
+
+void LyricsConfig::load(const std::string& path) {
+    try {
+        if (!fs::exists(path)) return;
+        std::ifstream f(path);
+        if (!f) return;
+        json j; f >> j;
+        x = j.value("x", x);
+        y = j.value("y", y);
+        width = j.value("width", width);
+        height = j.value("height", height);
+        alignment = j.value("alignment", alignment);
+        font_family = j.value("font_family", font_family);
+        font_size = j.value("font_size", font_size);
+        background_opacity = j.value("background_opacity", background_opacity);
+        show_shadow = j.value("show_shadow", show_shadow);
+        shadow_offset = j.value("shadow_offset", shadow_offset);
+        auto_scroll = j.value("auto_scroll", auto_scroll);
+        dynamic_color = j.value("dynamic_color", dynamic_color);
+        dynamic_shadow = j.value("dynamic_shadow", dynamic_shadow);
+
+        auto hex2rgb = [](const std::string& s, SDL_Color def) -> SDL_Color {
+            if (s.size() < 7 || s[0] != '#') return def;
+            auto hx = [](char c)->int{
+                if (c>='0'&&c<='9') return c-'0';
+                if (c>='a'&&c<='f') return c-'a'+10;
+                if (c>='A'&&c<='F') return c-'A'+10;
+                return 0;
+            };
+            return { (Uint8)(hx(s[1])*16+hx(s[2])),
+                     (Uint8)(hx(s[3])*16+hx(s[4])),
+                     (Uint8)(hx(s[5])*16+hx(s[6])), 255 };
+        };
+        current_line_color  = hex2rgb(j.value("current_line_color",  std::string("#b064fa")), current_line_color);
+        upcoming_line_color = hex2rgb(j.value("upcoming_line_color", std::string("#dcdce8")), upcoming_line_color);
+        background_color    = hex2rgb(j.value("background_color",    std::string("#222222")), background_color);
+        shadow_color        = hex2rgb(j.value("shadow_color",        std::string("#000000")), shadow_color);
+    } catch (...) {}
+}
+void LyricsConfig::save(const std::string& path) {
+    try {
+        auto rgb2hex = [](SDL_Color c) {
+            char buf[10];
+            std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", c.r, c.g, c.b);
+            return std::string(buf);
+        };
+        json j;
+        j["x"] = x; j["y"] = y; j["width"] = width; j["height"] = height;
+        j["alignment"] = alignment; j["font_family"] = font_family; j["font_size"] = font_size;
+        j["background_opacity"] = background_opacity;
+        j["show_shadow"] = show_shadow; j["shadow_offset"] = shadow_offset;
+        j["auto_scroll"] = auto_scroll;
+        j["dynamic_color"] = dynamic_color; j["dynamic_shadow"] = dynamic_shadow;
+        j["current_line_color"]  = rgb2hex(current_line_color);
+        j["upcoming_line_color"] = rgb2hex(upcoming_line_color);
+        j["background_color"]    = rgb2hex(background_color);
+        j["shadow_color"]        = rgb2hex(shadow_color);
+        std::ofstream f(path);
+        f << j.dump(2);
+    } catch (...) {}
+}
+
+
+
+
+struct LyricsEditor::Impl {
+    std::string text_buf_;
+    int  cursor_  = 0;
+    int  scroll_  = 0;
+    int  selection_anchor = -1;
+    bool mouse_selecting  = false;
+    bool cursor_visible   = true;
+    bool tag_menu_open_ = false;
+
+    std::string editing_track_;
+    bool dirty_    = false;
+    double last_edit_time_ = 0;
+    double last_parse_time_ = 0;
+    double last_rpc_push_  = 0;
+
+    std::string search_artist_, search_song_, search_target_track_;
+    std::string search_status_;
+    int search_focus = 0;
+    int search_selected_ = -1;
+    std::vector<SearchHit> search_results_;
+    std::atomic<bool> search_busy_{false};
+    std::atomic<bool> search_results_dirty_{false};
+    std::thread search_thread_;
+    std::mutex search_mutex_;
+    uint64_t search_generation_ = 0;
+    int search_scroll_ = 0;
+
+    int  options_focus_ = 0;
+    std::string options_hex_buf_;
+
+    std::string toast_;
+    double toast_until_ = 0;
+};
+
+static bool save_to_track_(const fs::path& lyrics_folder,
+                           const std::string& track_path,
+                           const std::string& content);
+
+LyricsEditor::LyricsEditor(App* app) : impl_(new Impl), app_(app) {
+    std::string home = get_env("USERPROFILE");
+    if (home.empty()) home = get_env("HOME");
+    if (home.empty()) home = ".";
+    config_path_ = join_path(home, ".melroms_lyrics_config.json");
+    config.load(config_path_);
+}
+LyricsEditor::~LyricsEditor() {
+    if (impl_->dirty_ && !impl_->editing_track_.empty()) {
+        save_to_track_(lyrics_folder(), impl_->editing_track_, impl_->text_buf_);
+    }
+    if (impl_->search_thread_.joinable()) impl_->search_thread_.join();
+    config.save(config_path_);
+}
+
+fs::path LyricsEditor::lyrics_folder() {
+    char buf[MAX_PATH] = {0};
+#ifdef _WIN32
+    GetModuleFileNameA(nullptr, buf, MAX_PATH);
+#endif
+    std::string p = buf;
+    auto slash = p.find_last_of("/\\");
+    std::string dir = (slash == std::string::npos) ? "." : p.substr(0, slash);
+    fs::path folder = fs::path(dir) / "lyrics";
+    try { fs::create_directories(folder); } catch (...) {}
+    return folder;
+}
+
+static bool save_to_track_(const fs::path& lyrics_folder,
+                           const std::string& track_path,
+                           const std::string& content) {
+    if (track_path.empty() || track_path.find("::") != std::string::npos) return false;
+    std::string base = lyrics_track_stem_(track_path);
+    if (base.empty()) return false;
+    try {
+        fs::create_directories(lyrics_folder);
+        std::ofstream f(U8P_(join_path(lyrics_folder.string(), base + ".lrc")),
+                        std::ios::binary);
+        if (!f) return false;
+        f << "[melroms-track-hash:" << track_hash_str_(track_path) << "]\n";
+        f << "[melroms-track-name:" << base << "]\n";
+        f << strip_melroms_markers_(content);
+        return static_cast<bool>(f);
+    } catch (const std::filesystem::filesystem_error&) {
+        return false;
+    }
+}
+
+void LyricsEditor::flush_now() {
+    if (!impl_->dirty_ || impl_->editing_track_.empty()) return;
+    save_to_track_(lyrics_folder(), impl_->editing_track_, impl_->text_buf_);
+    impl_->dirty_ = false;
+}
+
+void LyricsEditor::parse_content(const std::string& content) {
+    lyrics_.clear();
+    current_line_ = -1;
+    static const std::regex lrc_re(R"(^\[(\d+):(\d+(?:\.\d+)?)\])");
+    static const std::regex lrc_meta(R"(^\s*\[[A-Za-z0-9_\-]+:[^\]]*\]\s*$)");
+    std::istringstream ss(content);
+    std::string line;
+    while (std::getline(ss, line)) {
+        std::string t = trim(line);
+        if (t.empty()) continue;
+
+        if (t.rfind("[melroms-", 0) == 0) continue;
+        std::string text = t;
+        std::smatch m;
+        std::vector<double> timestamps;
+        while (std::regex_search(text, m, lrc_re) && m.position() == 0) {
+            int mm = std::stoi(m[1].str());
+            double sec = std::stod(m[2].str());
+            timestamps.push_back(mm * 60.0 + sec);
+            text = text.substr(m.length());
+        }
+        if (!timestamps.empty()) {
+            text = trim(text);
+            for (double timestamp : timestamps) {
+                LyricsLine l;
+                l.has_timestamp = true;
+                l.timestamp = timestamp;
+                l.text = text;
+                lyrics_.push_back(std::move(l));
+            }
+        } else if (!std::regex_match(t, lrc_meta)) {
+            LyricsLine l;
+            l.has_timestamp = false;
+            l.text = t;
+            lyrics_.push_back(l);
+        }
+    }
+}
+void LyricsEditor::parse_lrc_file(const std::string& path) {
+    lyrics_.clear();
+    current_line_ = -1;
+    try {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return;
+        std::stringstream ss; ss << f.rdbuf();
+        parse_content(ss.str());
+    } catch (...) {}
+}
+void LyricsEditor::parse_txt_file(const std::string& path) {
+    lyrics_.clear();
+    current_line_ = -1;
+    try {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return;
+        std::stringstream ss; ss << f.rdbuf();
+        parse_content(ss.str());
+    } catch (...) {}
+}
+
+std::string LyricsEditor::track_hash_for_path(const std::string& path) {
+    return track_hash_str_(path);
+}
+
+bool LyricsEditor::file_belongs_to_track(const std::string& lyric_path,
+                                         const std::string& track_path) {
+    if (track_path.empty()) return false;
+    std::string want = track_hash_str_(track_path);
+    std::ifstream f(lyric_path);
+    if (!f) return false;
+    std::string line;
+    int scanned = 0;
+    while (std::getline(f, line) && scanned < 6) {
+        ++scanned;
+        std::string t = trim(line);
+        if (t.rfind("[melroms-track-hash:", 0) == 0) {
+            auto end = t.find(']');
+            if (end != std::string::npos) {
+                std::string found = t.substr(20, end - 20);
+                return found == want;
+            }
+        }
+    }
+    return false;
+}
+
+bool LyricsEditor::load_lyrics_for_track(const std::string& path) {
+    if (path.empty() || path.find("::") != std::string::npos) return false;
+    fs::path folder = lyrics_folder();
+    std::string base = lyrics_track_stem_(path);
+    if (base.empty()) return false;
+
+
+    std::vector<std::string> hash_matched;
+    std::vector<std::string> name_candidates;
+    std::vector<std::string> fuzzy_candidates;
+
+
+    {
+        std::string lrc = join_path(folder.string(), base + ".lrc");
+        std::string txt = join_path(folder.string(), base + ".txt");
+        if (fs::exists(U8P_(lrc))) name_candidates.push_back(lrc);
+        if (fs::exists(U8P_(txt))) name_candidates.push_back(txt);
+    }
+
+
+    {
+        auto dash = base.find(" - ");
+        if (dash != std::string::npos) {
+            std::string song = base.substr(dash + 3);
+            std::string lrc = join_path(folder.string(), song + ".lrc");
+            std::string txt = join_path(folder.string(), song + ".txt");
+            if (fs::exists(U8P_(lrc))) name_candidates.push_back(lrc);
+            if (fs::exists(U8P_(txt))) name_candidates.push_back(txt);
+        }
+    }
+
+
+    try {
+        for (auto& e : fs::directory_iterator(folder)) {
+            if (!e.is_regular_file()) continue;
+            std::string ext = to_lower(e.path().extension().string());
+            if (ext != ".lrc" && ext != ".txt") continue;
+            std::string p = e.path().string();
+            if (file_belongs_to_track(p, path)) {
+                hash_matched.push_back(p);
+                continue;
+            }
+            std::string name = to_lower(e.path().filename().string());
+            if (name.find(to_lower(base)) != std::string::npos)
+                fuzzy_candidates.push_back(p);
+        }
+    } catch (...) {}
+
+
+    for (auto& p : hash_matched) {
+        std::string ext = to_lower(fs::path(p).extension().string());
+        if (ext == ".lrc") { parse_lrc_file(p); return true; }
+    }
+    for (auto& p : hash_matched) {
+        parse_txt_file(p);
+        return true;
+    }
+
+    for (auto& p : name_candidates) {
+        std::string ext = to_lower(fs::path(p).extension().string());
+        if (ext == ".lrc") { parse_lrc_file(p); return true; }
+    }
+    for (auto& p : name_candidates) {
+        parse_txt_file(p);
+        return true;
+    }
+
+    for (auto& p : fuzzy_candidates) {
+        std::string ext = to_lower(fs::path(p).extension().string());
+        if (ext == ".lrc") { parse_lrc_file(p); return true; }
+    }
+    for (auto& p : fuzzy_candidates) {
+        parse_txt_file(p);
+        return true;
+    }
+    return false;
+}
+
+void LyricsEditor::load_current_lyrics() {
+    std::string cur = app_ ? app_->current_track : "";
+    if (!impl_->editing_track_.empty() && impl_->editing_track_ != cur) {
+        if (impl_->dirty_) {
+            save_to_track_(lyrics_folder(), impl_->editing_track_, impl_->text_buf_);
+        }
+        impl_->dirty_ = false;
+    }
+    impl_->editing_track_ = cur;
+    impl_->text_buf_.clear();
+    impl_->cursor_ = 0;
+    impl_->scroll_ = 0;
+    impl_->selection_anchor = -1;
+    impl_->mouse_selecting = false;
+
+    if (cur.empty()) {
+        lyrics_.clear();
+        current_line_ = -1;
+        return;
+    }
+    if (cur.find("::") != std::string::npos) return;
+
+    bool loaded = load_lyrics_for_track(cur);
+    if (!loaded) {
+        lyrics_.clear();
+        current_line_ = -1;
+    }
+
+    std::ostringstream buf;
+    for (size_t i = 0; i < lyrics_.size(); ++i) {
+        auto& l = lyrics_[i];
+        if (l.has_timestamp) buf << "[" << format_time_mmss_cs(l.timestamp) << "] " << l.text;
+        else buf << l.text;
+        if (i + 1 < lyrics_.size()) buf << "\n";
+    }
+    impl_->text_buf_ = buf.str();
+    impl_->cursor_ = (int)impl_->text_buf_.size();
+    impl_->last_parse_time_ = now_seconds();
+
+    impl_->last_edit_time_ = 0;
+    impl_->last_rpc_push_  = 0;
+}
+
+void LyricsEditor::sync_lyrics_from_text() {
+    parse_content(impl_->text_buf_);
+}
+
+void LyricsEditor::update() {
+    if (app_) {
+        std::string cur = app_->current_track;
+        if (cur != impl_->editing_track_) {
+            if (impl_->dirty_ && !impl_->editing_track_.empty()) {
+                save_to_track_(lyrics_folder(), impl_->editing_track_, impl_->text_buf_);
+            }
+            impl_->dirty_ = false;
+            impl_->last_edit_time_ = 0;
+            load_current_lyrics();
+        }
+    }
+    if (app_ && app_->current_track == impl_->editing_track_) {
+        update_current_line(app_->current_track_position);
+    }
+    if (impl_->search_results_dirty_.exchange(false) && app_)
+        app_->needs_redraw = true;
+    double now = now_seconds();
+    if (impl_->dirty_ && now - impl_->last_parse_time_ >= 0.1) {
+        sync_lyrics_from_text();
+        impl_->last_parse_time_ = now;
+    }
+    if (!editor_open) return;
+
+    if (impl_->dirty_ && now - impl_->last_edit_time_ > 2.0) {
+        save_to_track_(lyrics_folder(), impl_->editing_track_, impl_->text_buf_);
+        impl_->dirty_ = false;
+    }
+    if (now - impl_->last_rpc_push_ > 8.0) {
+        push_rpc_editing(true);
+        impl_->last_rpc_push_ = now;
+    }
+    double since_edit = now - impl_->last_edit_time_;
+    if (since_edit > 0.5) {
+        impl_->cursor_visible = (((int)(now * 2.0)) % 2) == 0;
+    } else {
+        impl_->cursor_visible = true;
+    }
+}
+
+void LyricsEditor::update_current_line(double pos) {
+    int new_line = -1;
+    for (size_t i = 0; i < lyrics_.size(); ++i) {
+        if (lyrics_[i].has_timestamp && lyrics_[i].timestamp <= pos) new_line = (int)i;
+    }
+    if (new_line != current_line_) {
+        current_line_ = new_line;
+        if (app_) app_->needs_redraw = true;
+    }
+}
+
+bool LyricsEditor::has_timestamps() const {
+    for (const auto& l : lyrics_) {
+        if (l.has_timestamp) return true;
+    }
+    return false;
+}
+
+void LyricsEditor::save_lyrics(bool silent) {
+    if (impl_->editing_track_.empty()) return;
+    save_to_track_(lyrics_folder(), impl_->editing_track_, impl_->text_buf_);
+    impl_->dirty_ = false;
+    sync_lyrics_from_text();
+    impl_->last_parse_time_ = now_seconds();
+    if (!silent) {
+        impl_->toast_ = "Saved " + basename_no_ext(impl_->editing_track_) + ".lrc";
+        impl_->toast_until_ = now_seconds() + 2.0;
+    }
+}
+void LyricsEditor::auto_save() { save_lyrics(true); }
+
+void LyricsEditor::add_timestamp() {
+    if (!app_ || app_->current_track.empty()) return;
+    int pos = impl_->cursor_;
+    int line_start = pos;
+    while (line_start > 0 && impl_->text_buf_[line_start - 1] != '\n') line_start--;
+    int line_end = pos;
+    while (line_end < (int)impl_->text_buf_.size() && impl_->text_buf_[line_end] != '\n') line_end++;
+
+    static const std::regex lrc_prefix(R"(^\[\d+:\d+(?:\.\d+)?\]\s*)");
+    std::string line = impl_->text_buf_.substr(line_start, line_end - line_start);
+    std::string cleaned = std::regex_replace(line, lrc_prefix, "");
+
+    double t = app_->current_track_position;
+    std::string ts = "[" + format_time_mmss_cs(t) + "] ";
+
+    std::string new_line = ts + cleaned;
+    impl_->text_buf_.replace(line_start, line_end - line_start, new_line);
+    impl_->cursor_ = line_start + (int)new_line.size();
+    impl_->dirty_ = true;
+    impl_->last_edit_time_ = now_seconds();
+
+    if (impl_->cursor_ < (int)impl_->text_buf_.size() && impl_->text_buf_[impl_->cursor_] == '\n') {
+        impl_->cursor_++;
+    } else {
+        impl_->text_buf_.insert(impl_->cursor_, "\n");
+        impl_->cursor_++;
+    }
+    sync_lyrics_from_text();
+}
+void LyricsEditor::wrap_melroms() {
+    std::string c = impl_->text_buf_;
+    if (c.empty()) impl_->text_buf_ = "[MelRoms]\n\n[/MelRoms]";
+    else impl_->text_buf_ = "[MelRoms]\n" + c + "\n[/MelRoms]";
+    impl_->cursor_ = (int)impl_->text_buf_.size();
+    impl_->dirty_ = true;
+    impl_->last_edit_time_ = now_seconds();
+}
+void LyricsEditor::dedupe_lyrics() {
+    if (impl_->text_buf_.empty()) return;
+    static const std::regex ts_re(R"(\[(\d+):(\d+(?:\.\d+)?)\])");
+
+    struct Entry {
+        bool        has_ts = false;
+        double      timestamp = 0.0;
+        std::string text;
+        int         original_order = 0;
+    };
+    std::vector<Entry> entries;
+    int order_counter  = 0;
+    int expanded_count = 0;
+
+    std::istringstream ss(impl_->text_buf_);
+    std::string line;
+    while (std::getline(ss, line)) {
+        std::string t = trim(line);
+        if (t.empty()) continue;
+        std::vector<double> stamps;
+        std::string work = t;
+        std::smatch m;
+        while (std::regex_search(work, m, ts_re) && m.position() == 0) {
+            int    mm  = std::stoi(m[1].str());
+            double sec = std::stod(m[2].str());
+            stamps.push_back(mm * 60.0 + sec);
+            work = work.substr(m.length());
+            while (!work.empty() && (work[0] == ' ' || work[0] == '\t'))
+                work.erase(0, 1);
+        }
+
+        if (stamps.empty()) {
+            Entry e;
+            e.has_ts = false;
+            e.text   = t;
+            e.original_order = order_counter++;
+            entries.push_back(std::move(e));
+        } else {
+            if (stamps.size() > 1) ++expanded_count;
+            for (double ts : stamps) {
+                Entry e;
+                e.has_ts     = true;
+                e.timestamp  = ts;
+                e.text       = work;
+                e.original_order = order_counter++;
+                entries.push_back(std::move(e));
+            }
+        }
+    }
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const Entry& a, const Entry& b) {
+        if (a.has_ts && b.has_ts) return a.timestamp < b.timestamp;
+        if (a.has_ts != b.has_ts) return a.has_ts;
+        return a.original_order < b.original_order;
+    });
+
+    std::ostringstream out;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].has_ts)
+            out << "[" << format_time_mmss_cs(entries[i].timestamp) << "] "
+                << entries[i].text;
+        else
+            out << entries[i].text;
+        if (i + 1 < entries.size()) out << "\n";
+    }
+
+    impl_->text_buf_ = out.str();
+    impl_->cursor_   = (int)impl_->text_buf_.size();
+    impl_->dirty_    = true;
+    impl_->last_edit_time_ = now_seconds();
+    sync_lyrics_from_text();
+
+    if (expanded_count > 0) {
+        impl_->toast_ = "Expanded " + std::to_string(expanded_count) +
+                        " multi-timestamp line(s)";
+    } else {
+        impl_->toast_ = "No multi-timestamp lines found";
+    }
+    impl_->toast_until_ = now_seconds() + 2.5;
+}
+void LyricsEditor::push_rpc_editing(bool editing) {
+    if (!app_ || !app_->discord) return;
+    if (editing) {
+        int line = 0, chars = 0;
+        for (size_t i = 0; i < impl_->text_buf_.size() && (int)i < impl_->cursor_; ++i) {
+            if (impl_->text_buf_[i] == '\n') line++;
+            else chars++;
+        }
+        std::string song = basename_no_ext(impl_->editing_track_);
+        std::string artist;
+        try {
+            for (auto& a : app_->library.artists)
+                for (auto& t : a.tracks)
+                    if (t.path == impl_->editing_track_) {
+                        artist = a.name;
+                        if (!t.title.empty()) song = t.title;
+                        break;
+                    }
+        } catch (...) {}
+        app_->discord->set_editing(true, song, artist, line, chars);
+    } else {
+        app_->discord->set_editing(false);
+    }
+}
+
+void LyricsEditor::open_search(const Track* track) {
+    search_open = true;
+    impl_->search_focus = 0;
+    impl_->search_scroll_ = 0;
+    impl_->search_target_track_ = track
+        ? (track->path.empty() ? track->url : track->path)
+        : (app_ ? app_->current_track : "");
+    impl_->search_artist_ = track
+        ? (track->artist.empty() ? track->uploader : track->artist)
+        : (app_ ? app_->current_track_uploader : "");
+    impl_->search_song_ = track
+        ? (track->title.empty()
+            ? (track->name.empty() ? basename_no_ext(impl_->search_target_track_) : track->name)
+            : track->title)
+        : (app_ ? app_->current_track_title : "");
+    if (!track && app_ && !app_->current_track.empty()) {
+        try {
+            for (auto& a : app_->library.artists) {
+                for (auto& t : a.tracks) {
+                    if (t.path == app_->current_track) {
+                        impl_->search_artist_ = a.name;
+                        impl_->search_song_ = t.title.empty() ? basename_no_ext(t.path) : t.title;
+                        break;
+                    }
+                }
+            }
+        } catch (...) {}
+        if (impl_->search_song_.empty())
+            impl_->search_song_ = basename_no_ext(app_->current_track);
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        ++impl_->search_generation_;
+        impl_->search_selected_ = -1;
+        impl_->search_status_ = "Local library will be searched first. Enter a term or click Search.";
+        impl_->search_results_.clear();
+    }
+}
+void LyricsEditor::close_search() {
+    search_open = false;
+}
+void LyricsEditor::open_options()  { options_open = true; }
+
+std::vector<LyricsEditor::SearchHit>
+LyricsEditor::search_local_files(const std::string& query) {
+    std::vector<SearchHit> out;
+    if (query.empty()) return out;
+    fs::path folder = lyrics_folder();
+    if (!fs::exists(folder)) return out;
+
+    std::string q = to_lower(trim(query));
+    std::vector<std::string> words;
+    {
+        std::istringstream ws(q);
+        std::string w;
+        while (ws >> w) if (w.size() >= 2) words.push_back(w);
+    }
+    if (words.empty()) words.push_back(q);
+
+    static const std::regex ts_re(R"(\[\d+:\d+(?:\.\d+)?\])");
+    std::string target_base = to_lower(impl_->search_song_);
+    std::string target_artist_song = to_lower(
+        impl_->search_artist_ + " " + impl_->search_song_);
+    std::replace(target_artist_song.begin(), target_artist_song.end(), '_', ' ');
+    std::replace(target_artist_song.begin(), target_artist_song.end(), '-', ' ');
+    std::string normalized_query = q;
+    std::replace(normalized_query.begin(), normalized_query.end(), '_', ' ');
+    std::replace(normalized_query.begin(), normalized_query.end(), '-', ' ');
+    bool query_targets_track = !target_artist_song.empty() &&
+        (target_artist_song.find(normalized_query) != std::string::npos ||
+         normalized_query.find(target_artist_song) != std::string::npos);
+    std::vector<std::pair<int, SearchHit>> ranked;
+
+    try {
+        for (auto& e : fs::directory_iterator(folder)) {
+            if (!e.is_regular_file()) continue;
+            std::string ext = to_lower(e.path().extension().string());
+            if (ext != ".lrc" && ext != ".txt") continue;
+
+            std::string fname = e.path().filename().string();
+            std::string fname_lower = to_lower(fname);
+            std::string stem_lower = to_lower(e.path().stem().string());
+
+            std::ifstream f(e.path());
+            if (!f) continue;
+            std::stringstream ss;
+            ss << f.rdbuf();
+            std::string content = ss.str();
+            std::string content_lower = to_lower(content);
+
+            int score = 0;
+            if (query_targets_track && !impl_->search_target_track_.empty() &&
+                file_belongs_to_track(e.path().string(), impl_->search_target_track_)) score += 1000000;
+            if (query_targets_track && !target_base.empty() && stem_lower == target_base) score += 500000;
+            if (query_targets_track && !target_artist_song.empty() && stem_lower == target_artist_song) score += 400000;
+            if (fname_lower.find(q) != std::string::npos) score += 10000;
+
+            int filename_matches = 0;
+            int content_matches = 0;
+            for (auto& word : words) {
+                if (stem_lower.find(word) != std::string::npos) filename_matches++;
+                if (content_lower.find(word) != std::string::npos) content_matches++;
+            }
+            if (!words.empty() && filename_matches == (int)words.size()) score += 6000;
+            score += filename_matches * 1000;
+            if (!words.empty() && content_matches == (int)words.size()) score += 250;
+            else score += content_matches * 10;
+            if (score == 0) continue;
+
+            SearchHit h;
+            h.source = "local";
+            h.title = fname;
+            h.content = content;
+            h.synced = std::regex_search(content, ts_re);
+            h.is_local = true;
+            h.local_path = e.path().string();
+            ranked.emplace_back(score, std::move(h));
+        }
+    } catch (...) {}
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    for (size_t i = 0; i < ranked.size() && i < 60; ++i)
+        out.push_back(std::move(ranked[i].second));
+    return out;
+}
+
+namespace {
+
+std::vector<LyricsEditor::SearchHit> lrclib_search(const std::string& artist, const std::string& song) {
+    std::vector<LyricsEditor::SearchHit> out;
+    auto add_results = [&](const std::string& url, size_t limit) {
+        std::string body;
+        if (!HttpClient::get(url, body) || body.empty()) return;
+        try {
+            auto arr = json::parse(body);
+            if (!arr.is_array()) return;
+            for (auto& j : arr) {
+                std::string synced = j.value("syncedLyrics", std::string(""));
+                std::string plain = j.value("plainLyrics", std::string(""));
+                if (synced.empty() && plain.empty()) continue;
+                LyricsEditor::SearchHit h;
+                h.source = "lrclib";
+                h.title = j.value("artistName", "?") + " - " +
+                          j.value("trackName", "?");
+                h.content = !synced.empty() ? synced : plain;
+                h.synced = !synced.empty();
+                auto duplicate = std::find_if(out.begin(), out.end(),
+                    [&](const LyricsEditor::SearchHit& existing) {
+                        return existing.title == h.title &&
+                               existing.content == h.content;
+                    });
+                if (duplicate == out.end()) out.push_back(std::move(h));
+                if (out.size() >= limit) break;
+            }
+        } catch (...) {}
+    };
+    if (!artist.empty() && !song.empty()) {
+        std::string url = "https://lrclib.net/api/get?artist_name=" + url_encode(artist) +
+                          "&track_name=" + url_encode(song);
+        std::string body;
+        if (HttpClient::get(url, body) && !body.empty()) {
+            try {
+                auto j = json::parse(body);
+                std::string synced = j.value("syncedLyrics", std::string(""));
+                std::string plain  = j.value("plainLyrics", std::string(""));
+                if (!synced.empty() || !plain.empty()) {
+                    LyricsEditor::SearchHit h;
+                    h.source = "lrclib";
+                    h.title = j.value("artistName", artist) + " - " + j.value("trackName", song);
+                    h.content = !synced.empty() ? synced : plain;
+                    h.synced = !synced.empty();
+                    out.push_back(h);
+                }
+            } catch (...) {}
+        }
+    }
+    std::string query = trim(artist + " " + song);
+    if (!query.empty())
+        add_results("https://lrclib.net/api/search?q=" + url_encode(query), 5);
+    if (out.empty() && !song.empty())
+        add_results("https://lrclib.net/api/search?q=" + url_encode(song), 5);
+    return out;
+}
+
+std::vector<LyricsEditor::SearchHit> ovh_search(const std::string& artist, const std::string& song) {
+    std::vector<LyricsEditor::SearchHit> out;
+    std::string url = "https://api.lyrics.ovh/v1/" + url_encode(artist) + "/" + url_encode(song);
+    std::string body;
+    if (HttpClient::get(url, body) && !body.empty()) {
+        try {
+            auto j = json::parse(body);
+            std::string lyr = j.value("lyrics", std::string(""));
+            if (!lyr.empty()) {
+                LyricsEditor::SearchHit h;
+                h.source = "lyrics.ovh";
+                h.title = artist + " - " + song;
+                h.content = lyr;
+                h.synced = false;
+                out.push_back(h);
+            }
+        } catch (...) {}
+    }
+    return out;
+}
+
+std::vector<LyricsEditor::SearchHit> genius_search(const std::string& artist, const std::string& song) {
+    std::vector<LyricsEditor::SearchHit> out;
+    std::string url = "https://genius.com/api/search/multi?q=" + url_encode(artist + " " + song);
+    std::string body;
+    if (!HttpClient::get(url, body) || body.empty()) return out;
+    try {
+        auto j = json::parse(body);
+        if (!j.contains("response") || !j["response"].contains("sections")) return out;
+        for (auto& sec : j["response"]["sections"]) {
+            if (!sec.contains("hits")) continue;
+            for (auto& hit : sec["hits"]) {
+                if (!hit.contains("result")) continue;
+                auto& r = hit["result"];
+                std::string title = r.value("title", "?");
+                std::string primary = r.contains("primary_artist")
+                                    ? r["primary_artist"].value("name", "?") : "?";
+                std::string path = r.value("path", "");
+                if (path.empty()) continue;
+                LyricsEditor::SearchHit h;
+                h.source = "genius";
+                h.title = primary + " - " + title;
+                h.content = "https://genius.com" + path;
+                h.synced = false;
+                out.push_back(h);
+                if (out.size() >= 3) return out;
+            }
+        }
+    } catch (...) {}
+    return out;
+}
+
+}
+
+void LyricsEditor::perform_search(const std::string& artist, const std::string& song) {
+    if (impl_->search_busy_.load()) return;
+    if (impl_->search_thread_.joinable()) impl_->search_thread_.join();
+
+    std::string query_artist = trim(artist).empty() ? impl_->search_artist_ : artist;
+    std::string query_song = trim(song).empty() ? impl_->search_song_ : song;
+    if (trim(query_artist).empty() && trim(query_song).empty()) {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        impl_->search_results_.clear();
+        impl_->search_selected_ = -1;
+        impl_->search_status_ = "Enter an artist or song title to search.";
+        return;
+    }
+
+    std::string primary = query_song.empty() ? query_artist : query_song;
+    std::string secondary = query_artist;
+
+
+    std::vector<SearchHit> local;
+    if (!primary.empty()) local = search_local_files(primary);
+    if (local.empty() && !secondary.empty())
+        local = search_local_files(secondary);
+
+    if (local.empty() && !primary.empty() && !secondary.empty())
+        local = search_local_files(primary + " " + secondary);
+
+    impl_->search_busy_.store(true);
+    uint64_t generation;
+    {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        generation = ++impl_->search_generation_;
+        impl_->search_results_ = local;
+        impl_->search_selected_ = -1;
+        impl_->search_status_ = "Searching online...";
+    }
+
+    impl_->search_thread_ = std::thread([this, query_artist, query_song,
+                                         local, generation]() mutable {
+        std::vector<SearchHit> hits = std::move(local);
+
+        for (auto& h : lrclib_search(query_artist, query_song)) hits.push_back(h);
+        for (auto& h : ovh_search(query_artist, query_song))    hits.push_back(h);
+        for (auto& h : genius_search(query_artist, query_song)) hits.push_back(h);
+
+        size_t local_count = 0;
+        for (auto& h : hits) if (h.is_local) local_count++;
+
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        if (generation != impl_->search_generation_) {
+            impl_->search_busy_.store(false);
+            return;
+        }
+        impl_->search_results_ = std::move(hits);
+        impl_->search_selected_ = -1;
+        if (impl_->search_results_.empty()) {
+            impl_->search_status_ = "No local or online matches. Try a different term.";
+        } else {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "Found %zu result(s) - %zu local file(s).",
+                          impl_->search_results_.size(), local_count);
+            impl_->search_status_ = buf;
+        }
+        impl_->search_busy_.store(false);
+        impl_->search_results_dirty_.store(true);
+    });
+}
+
+void LyricsEditor::load_search_hit(int idx) {
+    SearchHit h;
+    {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        if (idx < 0 || idx >= (int)impl_->search_results_.size()) return;
+        h = impl_->search_results_[idx];
+    }
+
+    if (h.source == "genius") {
+        open_url_in_browser(h.content);
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        impl_->search_status_ = "Opened result in your browser.";
+        return;
+    }
+
+    std::string content = h.content;
+    if (h.is_local && !h.local_path.empty()) {
+        std::ifstream f(U8P_(h.local_path), std::ios::binary);
+        if (!f) {
+            std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+            impl_->search_status_ = "Could not read the selected lyrics file.";
+            return;
+        }
+        std::stringstream ss;
+        ss << f.rdbuf();
+        content = ss.str();
+    }
+    content = strip_melroms_markers_(content);
+    if (content.empty()) {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        impl_->search_status_ = "The selected result has no lyrics to apply.";
+        return;
+    }
+
+    if (!save_to_track_(lyrics_folder(), impl_->search_target_track_, content)) {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        impl_->search_status_ = "Could not save lyrics for the selected track.";
+        return;
+    }
+    if (impl_->search_target_track_ == impl_->editing_track_) {
+        impl_->text_buf_ = content;
+        impl_->cursor_ = (int)impl_->text_buf_.size();
+        impl_->dirty_ = false;
+        impl_->last_edit_time_ = 0;
+        sync_lyrics_from_text();
+        impl_->last_parse_time_ = now_seconds();
+    }
+    impl_->toast_ = "Applied lyrics from " + h.source;
+    impl_->toast_until_ = now_seconds() + 2.0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        impl_->search_status_ = "Lyrics applied to " +
+            basename_no_ext(impl_->search_target_track_) + ".";
+    }
+    close_search();
+}
+
+void LyricsEditor::draw_overlay(SDL_Renderer* r, SDL_Rect rc, SDL_Texture* album_surface) {
+    if (app_ == nullptr) return;
+    if (!app_->show_lyrics_overlay) return;
+    if (app_->current_track.empty()) return;
+    if (app_->current_track != impl_->editing_track_) return;
+
+    SDL_RenderSetClipRect(r, &rc);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    draw_fill_rect(r, rc, {30, 30, 35, (Uint8)config.background_opacity});
+
+    if (lyrics_.empty()) {
+        int tw, th;
+        g_fonts.measure("No lyrics loaded", config.font_size, false, tw, th);
+        g_fonts.render(r, "No lyrics loaded",
+                       rc.x + (rc.w - tw) / 2, rc.y + (rc.h - th) / 2,
+                       {200,200,220,255}, config.font_size, false);
+        SDL_RenderSetClipRect(r, nullptr);
+        return;
+    }
+
+    bool timed = has_timestamps();
+    SDL_Color cur_col = config.current_line_color;
+    SDL_Color up_col  = config.upcoming_line_color;
+    SDL_Color sh_col  = config.shadow_color;
+    (void)album_surface;
+
+    int fw, fh;
+    g_fonts.measure("A", config.font_size, false, fw, fh);
+    if (fh <= 0) fh = config.font_size + 4;
+    int line_h = fh + 4;
+
+    int pad_x = 10;
+    int max_w = rc.w - pad_x * 2;
+    if (max_w < 60) max_w = 60;
+
+    int max_vis = rc.h / line_h;
+    if (max_vis < 1) max_vis = 1;
+    if (max_vis > 60) max_vis = 60;
+
+    int src_start, src_end;
+    if (timed && current_line_ >= 0) {
+        src_start = std::max(0, current_line_ - 8);
+        src_end   = std::min((int)lyrics_.size(), current_line_ + 20);
+    } else if (timed) {
+        src_start = 0;
+        src_end   = std::min((int)lyrics_.size(), 20);
+    } else {
+        int max_start = std::max(0, (int)lyrics_.size() - 1);
+        app_->lyrics_scroll_offset = std::clamp(app_->lyrics_scroll_offset, 0, max_start);
+        src_start = app_->lyrics_scroll_offset;
+        src_end   = std::min((int)lyrics_.size(), src_start + 20);
+    }
+
+    struct VLine { int src; std::string text; };
+    std::vector<VLine> vlines;
+
+    auto push_wrapped = [&](int src_idx, const std::string& raw) {
+        if (raw.empty()) { vlines.push_back({src_idx, ""}); return; }
+        int tw, th;
+        g_fonts.measure(raw, config.font_size, false, tw, th);
+        if (tw <= max_w) { vlines.push_back({src_idx, raw}); return; }
+
+        std::istringstream ws(raw);
+        std::string word, cur;
+        while (ws >> word) {
+            std::string test = cur.empty() ? word : (cur + " " + word);
+            int wtest, htest;
+            g_fonts.measure(test, config.font_size, false, wtest, htest);
+            if (wtest <= max_w) { cur = test; continue; }
+            if (!cur.empty()) { vlines.push_back({src_idx, cur}); cur.clear(); }
+
+            int ww, wh;
+            g_fonts.measure(word, config.font_size, false, ww, wh);
+            if (ww > max_w) {
+                std::string piece;
+                for (int offset = 0; offset < (int)word.size();) {
+                    int next = utf8_next_offset_(word, offset);
+                    std::string unit = word.substr(offset, next - offset);
+                    std::string try_p = piece + unit;
+                    int pw, ph;
+                    g_fonts.measure(try_p, config.font_size, false, pw, ph);
+                    if (pw > max_w && !piece.empty()) {
+                        vlines.push_back({src_idx, piece});
+                        piece.clear();
+                    }
+                    piece += unit;
+                    offset = next;
+                }
+                if (!piece.empty()) cur = piece;
+            } else {
+                cur = word;
+            }
+        }
+        if (!cur.empty()) vlines.push_back({src_idx, cur});
+    };
+
+    for (int i = src_start; i < src_end; ++i)
+        push_wrapped(i, lyrics_[i].text);
+
+    if (vlines.empty()) { SDL_RenderSetClipRect(r, nullptr); return; }
+
+    int focus = -1;
+    if (timed && current_line_ >= 0) {
+        for (int v = 0; v < (int)vlines.size(); ++v) {
+            if (vlines[v].src == current_line_) { focus = v; break; }
+        }
+        if (focus < 0) focus = 0;
+    }
+
+    int vis_start, vis_end;
+    if (timed && focus >= 0) {
+        int half = max_vis / 2;
+        vis_start = focus - half;
+        if (vis_start < 0) vis_start = 0;
+        if (vis_start + max_vis > (int)vlines.size())
+            vis_start = std::max(0, (int)vlines.size() - max_vis);
+        vis_end = std::min((int)vlines.size(), vis_start + max_vis);
+    } else if (timed) {
+        vis_start = 0;
+        vis_end   = std::min((int)vlines.size(), max_vis);
+    } else {
+        int max_vs = std::max(0, (int)vlines.size() - max_vis);
+        if (app_->lyrics_scroll_offset > max_vs) app_->lyrics_scroll_offset = max_vs;
+        vis_start = app_->lyrics_scroll_offset;
+        vis_end   = std::min((int)vlines.size(), vis_start + max_vis);
+    }
+
+    int total = (vis_end - vis_start) * line_h;
+    int y0 = rc.y + (rc.h - total) / 2;
+
+    for (int v = vis_start; v < vis_end; ++v) {
+        const VLine& vl = vlines[v];
+        bool is_cur = timed && (vl.src == current_line_);
+        SDL_Color col = is_cur ? cur_col : up_col;
+        int tw, th;
+        g_fonts.measure(vl.text, config.font_size, false, tw, th);
+
+        int x;
+        if (config.alignment == "left")        x = rc.x + pad_x;
+        else if (config.alignment == "right")  x = rc.x + rc.w - tw - pad_x;
+        else                                   x = rc.x + (rc.w - tw) / 2;
+        if (x < rc.x + 2) x = rc.x + 2;
+        if (x + tw > rc.x + rc.w - 2) x = rc.x + rc.w - tw - 2;
+
+        int y = y0 + (v - vis_start) * line_h;
+        if (y + th < rc.y) continue;
+        if (y > rc.y + rc.h) continue;
+
+        if (config.show_shadow) {
+            g_fonts.render(r, vl.text,
+                           x + config.shadow_offset,
+                           y + config.shadow_offset,
+                           sh_col, config.font_size, false);
+        }
+        g_fonts.render(r, vl.text, x, y, col, config.font_size, false);
+    }
+
+    if (!timed && (int)vlines.size() > max_vis) {
+        g_fonts.render(r, "[wheel to scroll]", rc.x + 6, rc.y + rc.h - 18,
+                       {140,140,160,255}, 10, false);
+    }
+
+    SDL_RenderSetClipRect(r, nullptr);
+}
+
+void LyricsEditor::draw_editor(SDL_Renderer* r, int w, int h) {
+    if (!editor_open) return;
+    SDL_Rect panel = centered_panel_(w, h, 800, 640);
+    draw_fill_rect(r, panel, THEME.menu_bg);
+    draw_outline_rect(r, panel, THEME.accent, 1);
+
+    SDL_Rect tb = { panel.x, panel.y, panel.w, 34 };
+    draw_fill_rect(r, tb, THEME.header_bg);
+    g_fonts.render(r, "Lyrics Editor - " + basename_no_ext(impl_->editing_track_),
+                   panel.x + 12, panel.y + 8, THEME.nowplaying, 13, true);
+
+    SDL_Rect tb2 = { panel.x, panel.y + 34, panel.w, 34 };
+    draw_fill_rect(r, tb2, THEME.sidebar);
+    const char* labs[] = {"+ TS", "[MelRoms]", "-5s", "+5s", "Search", "DeDupe", "Options", "Tags v"};
+    SDL_Color cols[] = {THEME.nowplaying, {255,150,255,255}, THEME.text,
+                        THEME.text, THEME.text, {150,220,255,255},
+                        THEME.sidebar_accent, THEME.accent_green};
+    int bx = panel.x + 8;
+    int tag_menu_x = panel.x + 8;
+    for (int i = 0; i < 8; ++i) {
+        int tw, th;
+        g_fonts.measure(labs[i], 12, false, tw, th);
+        SDL_Rect rr = { bx, tb2.y + 6, tw + 16, 22 };
+        draw_fill_rect(r, rr, THEME.header_bg);
+        g_fonts.render(r, labs[i], rr.x + 8, rr.y + 5, cols[i], 12, false);
+        if (i == 7) tag_menu_x = rr.x;
+        bx += rr.w + 6;
+    }
+    {
+        int tw, th; g_fonts.measure("Save", 12, true, tw, th);
+        SDL_Rect rr = { panel.x + panel.w - tw - 24, tb2.y + 6, tw + 16, 22 };
+        draw_fill_rect(r, rr, {42, 42, 62, 255});
+        g_fonts.render(r, "Save", rr.x + 8, rr.y + 5, {0,255,136,255}, 12, true);
+    }
+
+    SDL_Rect ed = { panel.x + 8, panel.y + 76, panel.w - 16, panel.h - 76 - 40 };
+    draw_fill_rect(r, ed, THEME.bg);
+    draw_outline_rect(r, ed, THEME.border, 1);
+
+    const int EDITOR_FONT_SIZE = 12;
+    const int line_h = 20;
+
+    int visible_lines = ed.h / line_h - 1;
+    if (visible_lines < 1) visible_lines = 1;
+
+    int cursor_line = 0, cursor_col = 0;
+    cursor_to_linecol_(impl_->text_buf_, impl_->cursor_, cursor_line, cursor_col);
+
+    std::vector<std::string> lines;
+    {
+        std::istringstream ss(impl_->text_buf_);
+        std::string l;
+        while (std::getline(ss, l)) lines.push_back(l);
+        if (impl_->text_buf_.empty() || impl_->text_buf_.back() == '\n')
+            lines.push_back("");
+    }
+
+    if (cursor_line < impl_->scroll_) impl_->scroll_ = cursor_line;
+    if (cursor_line >= impl_->scroll_ + visible_lines)
+        impl_->scroll_ = cursor_line - visible_lines + 1;
+    if (impl_->scroll_ < 0) impl_->scroll_ = 0;
+    int total_lines = (int)lines.size();
+    int max_scroll = std::max(0, total_lines - visible_lines);
+    if (impl_->scroll_ > max_scroll) impl_->scroll_ = max_scroll;
+
+    int sS = sel_start_(impl_->cursor_, impl_->selection_anchor);
+    int sE = sel_end_(impl_->cursor_, impl_->selection_anchor);
+    SDL_RenderSetClipRect(r, &ed);
+
+    if (sS >= 0 && sE > sS) {
+        int running = 0;
+        for (int li = 0; li < (int)lines.size(); ++li) {
+            int line_start = running;
+            int line_end   = line_start + (int)lines[li].size();
+            int ov_s = std::max(line_start, sS);
+            int ov_e = std::min(line_end,   sE);
+            if (ov_s < ov_e &&
+                li >= impl_->scroll_ &&
+                li <  impl_->scroll_ + visible_lines) {
+                int col_start = ov_s - line_start;
+                int col_end   = ov_e - line_start;
+                int vi = li - impl_->scroll_;
+                int y  = ed.y + 6 + vi * line_h;
+                int x1_off = 0, x2_off = 0, dummy = 0;
+                g_fonts.measure(lines[li].substr(0, col_start),
+                                EDITOR_FONT_SIZE, false, x1_off, dummy);
+                g_fonts.measure(lines[li].substr(0, col_end),
+                                EDITOR_FONT_SIZE, false, x2_off, dummy);
+                int x1 = ed.x + 10 + x1_off;
+                int x2 = ed.x + 10 + x2_off;
+                SDL_Rect sel = { x1, y, x2 - x1, line_h - 4 };
+                draw_fill_rect(r, sel, {80, 120, 220, 130});
+            }
+            running = line_end + 1;
+        }
+    }
+
+    for (int i = 0; i < visible_lines; ++i) {
+        int li = impl_->scroll_ + i;
+        if (li < 0 || li >= (int)lines.size()) continue;
+        int y = ed.y + 6 + i * line_h;
+        g_fonts.render(r, lines[li], ed.x + 10, y, THEME.text,
+                       EDITOR_FONT_SIZE, false);
+    }
+
+    if (impl_->cursor_visible &&
+        cursor_line >= impl_->scroll_ &&
+        cursor_line <  impl_->scroll_ + visible_lines &&
+        cursor_line <  (int)lines.size()) {
+        int vi = cursor_line - impl_->scroll_;
+        int y  = ed.y + 6 + vi * line_h;
+        int cw2 = 0, ch2 = 0;
+        std::string prefix;
+        if (cursor_col > 0)
+            prefix = lines[cursor_line].substr(0, utf8_byte_offset_(lines[cursor_line], cursor_col));
+        g_fonts.measure(prefix, EDITOR_FONT_SIZE, false, cw2, ch2);
+        SDL_Rect cur = { ed.x + 10 + cw2, y, 2, line_h - 4 };
+        draw_fill_rect(r, cur, THEME.nowplaying);
+    }
+    SDL_RenderSetClipRect(r, nullptr);
+    if (impl_->tag_menu_open_) {
+        int menu_w = 150, row_h = 22;
+        int menu_x = std::min(tag_menu_x, panel.x + panel.w - menu_w - 4);
+        int menu_y = tb2.y + tb2.h;
+        SDL_Rect menu = {menu_x, menu_y, menu_w,
+                         (int)LYRICS_SECTION_TAGS.size() * row_h + 8};
+        draw_fill_rect(r, menu, THEME.menu_bg);
+        draw_outline_rect(r, menu, THEME.border, 1);
+        int mouse_x = 0, mouse_y = 0;
+        SDL_GetMouseState(&mouse_x, &mouse_y);
+        for (size_t i = 0; i < LYRICS_SECTION_TAGS.size(); ++i) {
+            SDL_Rect row = {menu.x + 4, menu.y + 4 + (int)i * row_h,
+                            menu.w - 8, row_h - 1};
+            bool hover = mouse_x >= row.x && mouse_x < row.x + row.w &&
+                         mouse_y >= row.y && mouse_y < row.y + row.h;
+            if (hover) draw_fill_rect(r, row, THEME.menu_hover);
+            g_fonts.render(r, "[" + LYRICS_SECTION_TAGS[i] + "]",
+                           row.x + 8, row.y + 5,
+                           hover ? THEME.accent_green : THEME.text, 11, false);
+        }
+    }
+
+    SDL_Rect sb = { panel.x, panel.y + panel.h - 28, panel.w, 28 };
+    draw_fill_rect(r, sb, THEME.header_bg);
+    std::string status = impl_->dirty_ ? "* edited" : "saved";
+    g_fonts.render(r, status, sb.x + 10, sb.y + 6, THEME.text_dim, 11, false);
+    if (now_seconds() < impl_->toast_until_)
+        g_fonts.render(r, impl_->toast_, sb.x + 120, sb.y + 6,
+                       {0,255,136,255}, 11, false);
+    g_fonts.render(r, "click to place cursor - drag to select - Ctrl+C/V/X/A - ESC to close",
+                   sb.x + panel.w - 500, sb.y + 6, THEME.text_dim, 11, false);
+}
+
+void LyricsEditor::draw_search(SDL_Renderer* r, int w, int h) {
+    if (!search_open) return;
+    SDL_Rect panel = centered_panel_(w, h, 760, 540);
+    draw_fill_rect(r, panel, THEME.menu_bg);
+    draw_outline_rect(r, panel, THEME.accent, 1);
+
+    SDL_Rect tb = { panel.x, panel.y, panel.w, 34 };
+    draw_fill_rect(r, tb, THEME.header_bg);
+    g_fonts.render(r, "Search Lyrics", panel.x + 12, panel.y + 8,
+                   THEME.nowplaying, 13, true);
+
+
+    std::string track_lbl = "Track: " + impl_->search_artist_ + " - " +
+                            impl_->search_song_;
+    std::string hash_lbl  = "Hash: " + track_hash_for_path(impl_->search_target_track_);
+    g_fonts.render(r, track_lbl, panel.x + 12, panel.y + 42,
+                   THEME.text_dim, 11, false, panel.w - 24);
+    g_fonts.render(r, hash_lbl, panel.x + 12, panel.y + 56,
+                   THEME.text_dim, 10, false, panel.w - 24);
+
+    int y = panel.y + 78;
+    g_fonts.render(r, "Artist:", panel.x + 20, y + 6, THEME.text, 12, false);
+    SDL_Rect ar = { panel.x + 100, y, panel.w - 120, 26 };
+    draw_fill_rect(r, ar, THEME.list_bg);
+    draw_outline_rect(r, ar,
+        impl_->search_focus == 0 ? THEME.accent_green : THEME.border,
+        impl_->search_focus == 0 ? 2 : 1);
+    g_fonts.render(r, impl_->search_artist_.empty() ? "..." : impl_->search_artist_,
+                   ar.x + 6, ar.y + 6, THEME.text, 12, false);
+    if (impl_->search_focus == 0) {
+        int cw, ch;
+        g_fonts.measure(impl_->search_artist_, 12, false, cw, ch);
+        SDL_Rect cur = { ar.x + 6 + cw, ar.y + 5, 1, 16 };
+        draw_fill_rect(r, cur, THEME.nowplaying);
+    }
+
+    y += 36;
+    g_fonts.render(r, "Song:", panel.x + 20, y + 6, THEME.text, 12, false);
+    SDL_Rect sr = { panel.x + 100, y, panel.w - 120, 26 };
+    draw_fill_rect(r, sr, THEME.list_bg);
+    draw_outline_rect(r, sr,
+        impl_->search_focus == 1 ? THEME.accent_green : THEME.border,
+        impl_->search_focus == 1 ? 2 : 1);
+    g_fonts.render(r, impl_->search_song_.empty() ? "..." : impl_->search_song_,
+                   sr.x + 6, sr.y + 6, THEME.text, 12, false);
+    if (impl_->search_focus == 1) {
+        int cw, ch;
+        g_fonts.measure(impl_->search_song_, 12, false, cw, ch);
+        SDL_Rect cur = { sr.x + 6 + cw, sr.y + 5, 1, 16 };
+        draw_fill_rect(r, cur, THEME.nowplaying);
+    }
+
+    y += 34;
+    SDL_Rect btn = { panel.x + 100, y, 110, 26 };
+    draw_fill_rect(r, btn, THEME.header_bg);
+    g_fonts.render(r, "Search", btn.x + 24, btn.y + 6, THEME.nowplaying, 12, true);
+
+    SDL_Rect ob = { panel.x + 218, y, 150, 26 };
+    draw_fill_rect(r, ob, THEME.header_bg);
+    g_fonts.render(r, "Web Search", ob.x + 8, ob.y + 6, {100,200,255,255}, 12, true);
+
+    std::string status;
+    {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        status = impl_->search_status_;
+    }
+    g_fonts.render(r, status, panel.x + 380, y + 6,
+                   THEME.text_dim, 11, false, panel.w - 400);
+
+    y += 34;
+    int results_h = std::max(64, panel.h - 182 - 50 - 100);
+    SDL_Rect lr = { panel.x + 16, y, panel.w - 32, results_h };
+    SDL_Rect preview = { lr.x, lr.y + lr.h + 8, lr.w,
+                         std::max(1, panel.y + panel.h - 50 -
+                                     (lr.y + lr.h + 8)) };
+    draw_fill_rect(r, lr, THEME.bg);
+    draw_outline_rect(r, lr, THEME.border, 1);
+    draw_fill_rect(r, preview, THEME.list_bg);
+    draw_outline_rect(r, preview, THEME.border, 1);
+
+    SearchHit selected_hit;
+    bool has_selected = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+        if (impl_->search_selected_ >= 0 &&
+            impl_->search_selected_ < (int)impl_->search_results_.size()) {
+            selected_hit = impl_->search_results_[impl_->search_selected_];
+            has_selected = true;
+        }
+        SDL_RenderSetClipRect(r, &lr);
+        int row_y = lr.y + 6 - impl_->search_scroll_ * 22;
+        for (size_t i = 0; i < impl_->search_results_.size(); ++i) {
+            auto& h = impl_->search_results_[i];
+            int this_y = row_y + (int)i * 22;
+            if (this_y + 20 < lr.y) continue;
+            if (this_y > lr.y + lr.h - 12) break;
+            if ((int)i == impl_->search_selected_) {
+                SDL_Rect selected = {lr.x + 2, this_y - 1, lr.w - 4, 20};
+                draw_fill_rect(r, selected, THEME.search_accent);
+            }
+
+            SDL_Color c = THEME.text;
+            std::string prefix;
+            if (h.is_local) {
+                prefix = "[local] ";
+                c = SDL_Color{120, 240, 180, 255};
+            } else {
+                prefix = "[" + h.source + "] ";
+                c = h.synced ? THEME.accent_green : THEME.text;
+            }
+            std::string label = prefix + h.title;
+            if (h.synced) label += "  [synced]";
+            g_fonts.render(r, label, lr.x + 10, this_y, c, 12, false, lr.w - 20);
+        }
+        SDL_RenderSetClipRect(r, nullptr);
+        if (impl_->search_results_.empty() && !impl_->search_busy_.load()) {
+            g_fonts.render(r, "(no results yet - type a search term or click Search)",
+                           lr.x + 10, lr.y + 6, THEME.text_dim, 12, false);
+        }
+        if (impl_->search_busy_.load()) {
+            g_fonts.render(r, "(searching online...)",
+                           lr.x + 10, lr.y + lr.h - 20, THEME.text_dim, 10, false);
+        }
+    }
+
+    g_fonts.render(r, has_selected
+                       ? selected_hit.title +
+                           (selected_hit.synced ? "  [timestamped]" : "  [plain]")
+                       : "Select a result to preview it.",
+                   preview.x + 8, preview.y + 6,
+                   has_selected ? THEME.text : THEME.text_dim, 11, true,
+                   preview.w - 16);
+    if (has_selected && selected_hit.source != "genius") {
+        std::istringstream lines(strip_melroms_markers_(selected_hit.content));
+        std::string line;
+        int shown = 0;
+        while (shown < 2 && std::getline(lines, line)) {
+            line = trim(line);
+            if (line.empty()) continue;
+            g_fonts.render(r, line, preview.x + 8, preview.y + 25 + shown * 16,
+                           THEME.text_dim, 10, false, preview.w - 16);
+            ++shown;
+        }
+    } else if (has_selected) {
+        g_fonts.render(r, "This result opens in your browser.",
+                       preview.x + 8, preview.y + 25, THEME.text_dim, 10, false);
+    }
+
+    SDL_Rect apply_btn = { panel.x + panel.w - 210, panel.y + panel.h - 40, 110, 26 };
+    draw_fill_rect(r, apply_btn, has_selected ? THEME.header_bg : THEME.list_bg);
+    g_fonts.render(r, has_selected && selected_hit.source == "genius"
+                        ? "Open Selected" : "Apply Selected",
+                   apply_btn.x + 8, apply_btn.y + 6,
+                   has_selected ? THEME.nowplaying : THEME.text_dim, 11, true);
+
+    SDL_Rect close_btn = { panel.x + panel.w - 90, panel.y + panel.h - 40, 74, 26 };
+    draw_fill_rect(r, close_btn, THEME.header_bg);
+    g_fonts.render(r, "Close", close_btn.x + 12, close_btn.y + 6, THEME.text, 12, false);
+
+    g_fonts.render(r, "Select to preview  -  Apply Selected saves lyrics",
+                   panel.x + 16, panel.y + panel.h - 34, THEME.text_dim, 10, false);
+}
+
+void LyricsEditor::draw_options(SDL_Renderer* r, int w, int h) {
+    if (!options_open) return;
+    SDL_Rect panel = centered_panel_(w, h, 480, 620);
+    draw_fill_rect(r, panel, THEME.menu_bg);
+    draw_outline_rect(r, panel, THEME.accent, 1);
+    SDL_Rect title = {panel.x, panel.y, panel.w, 38};
+    draw_fill_rect(r, title, THEME.header_bg);
+    g_fonts.render(r, "LYRICS OVERLAY", panel.x + 14, panel.y + 12,
+                   THEME.accent, 13, true);
+    SDL_RenderSetClipRect(r, &panel);
+
+    const char* labels[] = {
+        "X position", "Y position", "Width", "Height", "Font size",
+        "Background opacity", "Shadow offset", "Alignment", "Background color",
+        "Show shadow", "Auto-scroll", "Dynamic color", "Dynamic shadow"
+    };
+    auto number_value = [&](int row) {
+        switch (row) {
+            case 0: return std::to_string(config.x);
+            case 1: return std::to_string(config.y);
+            case 2: return std::to_string(config.width);
+            case 3: return std::to_string(config.height);
+            case 4: return std::to_string(config.font_size);
+            case 5: return std::to_string(config.background_opacity);
+            default: return std::to_string(config.shadow_offset);
+        }
+    };
+    int right = panel.x + panel.w;
+    int start_y = panel.y + 46;
+    const int row_step = 32;
+    for (int i = 0; i < 13; ++i) {
+        SDL_Rect row = {panel.x + 12, start_y + i * row_step, panel.w - 24, 28};
+        draw_fill_rect(r, row, THEME.list_bg);
+        g_fonts.render(r, labels[i], row.x + 10, row.y + 8,
+                       THEME.text, 11, false, row.w - 142);
+        if (i < 7) {
+            SDL_Rect minus = {right - 72, row.y + 4, 26, 20};
+            SDL_Rect plus  = {right - 38, row.y + 4, 26, 20};
+            draw_fill_rect(r, minus, THEME.header_bg);
+            draw_fill_rect(r, plus, THEME.header_bg);
+            g_fonts.render(r, "-", minus.x + 9, minus.y + 4, THEME.text, 12, true);
+            g_fonts.render(r, "+", plus.x + 8, plus.y + 4, THEME.text, 12, true);
+            g_fonts.render(r, number_value(i), right - 128, row.y + 8,
+                           THEME.text, 11, true, 48);
+        } else if (i == 7) {
+            SDL_Rect value = {right - 104, row.y + 4, 92, 20};
+            draw_fill_rect(r, value, THEME.header_bg);
+            std::string align = config.alignment;
+            std::transform(align.begin(), align.end(), align.begin(),
+                           [](unsigned char c) { return (char)std::toupper(c); });
+            g_fonts.render(r, align, value.x + 8, value.y + 4, THEME.text, 10, true);
+        } else if (i == 8) {
+            SDL_Rect swatch = {right - 46, row.y + 5, 28, 18};
+            draw_fill_rect(r, swatch, config.background_color);
+            draw_outline_rect(r, swatch, THEME.text_dim, 1);
+        } else {
+            bool enabled = i == 9 ? config.show_shadow
+                         : i == 10 ? config.auto_scroll
+                         : i == 11 ? config.dynamic_color
+                                   : config.dynamic_shadow;
+            SDL_Rect toggle = {right - 58, row.y + 4, 46, 20};
+            draw_fill_rect(r, toggle, enabled ? THEME.accent_green : THEME.header_bg);
+            g_fonts.render(r, enabled ? "ON" : "OFF", toggle.x + 9, toggle.y + 4,
+                           enabled ? THEME.bg : THEME.text_dim, 10, true);
+        }
+    }
+    SDL_RenderSetClipRect(r, nullptr);
+    SDL_Rect close = {right - 74, panel.y + panel.h - 32, 58, 22};
+    draw_fill_rect(r, close, THEME.header_bg);
+    g_fonts.render(r, "Close", close.x + 12, close.y + 5, THEME.text, 10, true);
+}
+
+void LyricsEditor::toggle() {
+    if (editor_open) close_editor();
+    else             open_editor();
+}
+void LyricsEditor::open_editor() {
+    editor_open = true;
+    load_current_lyrics();
+}
+void LyricsEditor::close_editor() {
+    if (impl_->dirty_ && !impl_->editing_track_.empty()) {
+        save_to_track_(lyrics_folder(), impl_->editing_track_, impl_->text_buf_);
+        impl_->dirty_ = false;
+    }
+    push_rpc_editing(false);
+    editor_open = false;
+}
+void LyricsEditor::scroll_manual(int delta) {
+    app_->lyrics_scroll_offset = std::max(0, app_->lyrics_scroll_offset + delta);
+}
+
+bool LyricsEditor::handle_event(const SDL_Event& e, int w, int h) {
+    if (search_open) {
+        if (e.type == SDL_TEXTINPUT) { on_text_input(e.text.text); return true; }
+        if (e.type == SDL_KEYDOWN) {
+            SDL_Keycode k = e.key.keysym.sym;
+            Uint16 mod    = e.key.keysym.mod;
+            if (k == SDLK_ESCAPE) { close_search(); return true; }
+            if (k == SDLK_TAB)    { impl_->search_focus = 1 - impl_->search_focus; return true; }
+            if (k == SDLK_BACKSPACE) {
+                std::string* t = (impl_->search_focus == 0)
+                               ? &impl_->search_artist_ : &impl_->search_song_;
+                if (!t->empty()) t->erase(utf8_prev_offset_(*t, (int)t->size()));
+                return true;
+            }
+            if (k == SDLK_v && (mod & KMOD_CTRL)) {
+                std::string txt = normalize_newlines(FileDialog::clipboard_text());
+                if (!txt.empty()) {
+                    if (impl_->search_focus == 0) impl_->search_artist_ += txt;
+                    else                          impl_->search_song_   += txt;
+                }
+                return true;
+            }
+            if (k == SDLK_RETURN) {
+                perform_search(impl_->search_artist_, impl_->search_song_);
+                return true;
+            }
+            return true;
+        }
+        if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
+            int mx = e.button.x, my = e.button.y;
+            SDL_Rect panel = centered_panel_(w, h, 760, 540);
+            SDL_Rect ar = { panel.x + 100, panel.y + 78, panel.w - 120, 26 };
+            if (mx >= ar.x && mx < ar.x + ar.w && my >= ar.y && my < ar.y + ar.h) {
+                impl_->search_focus = 0; return true;
+            }
+            SDL_Rect sr = { panel.x + 100, panel.y + 114, panel.w - 120, 26 };
+            if (mx >= sr.x && mx < sr.x + sr.w && my >= sr.y && my < sr.y + sr.h) {
+                impl_->search_focus = 1; return true;
+            }
+            SDL_Rect sbtn = { panel.x + 100, panel.y + 148, 110, 26 };
+            if (mx >= sbtn.x && mx < sbtn.x + sbtn.w &&
+                my >= sbtn.y && my < sbtn.y + sbtn.h) {
+                perform_search(impl_->search_artist_, impl_->search_song_);
+                return true;
+            }
+            SDL_Rect ob = { panel.x + 218, panel.y + 148, 150, 26 };
+            if (mx >= ob.x && mx < ob.x + ob.w &&
+                my >= ob.y && my < ob.y + ob.h) {
+                std::string q = trim(impl_->search_artist_ + " " +
+                                     impl_->search_song_);
+                if (!q.empty())
+                    open_url_in_browser("https://www.google.com/search?q=" +
+                                         url_encode(q + " lyrics"));
+                return true;
+            }
+            SDL_Rect apply_btn = { panel.x + panel.w - 210,
+                                   panel.y + panel.h - 40, 110, 26 };
+            if (mx >= apply_btn.x && mx < apply_btn.x + apply_btn.w &&
+                my >= apply_btn.y && my < apply_btn.y + apply_btn.h) {
+                int selected = -1;
+                {
+                    std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+                    selected = impl_->search_selected_;
+                }
+                if (selected >= 0) load_search_hit(selected);
+                return true;
+            }
+            SDL_Rect close_btn = { panel.x + panel.w - 90, panel.y + panel.h - 40, 74, 26 };
+            if (mx >= close_btn.x && mx < close_btn.x + close_btn.w &&
+                my >= close_btn.y && my < close_btn.y + close_btn.h) {
+                close_search(); return true;
+            }
+            int results_h = std::max(64, panel.h - 182 - 50 - 100);
+            SDL_Rect lr = { panel.x + 16, panel.y + 182, panel.w - 32, results_h };
+            if (mx >= lr.x && mx < lr.x + lr.w &&
+                my >= lr.y && my < lr.y + lr.h) {
+                int rel = my - lr.y - 6 + impl_->search_scroll_ * 22;
+                int idx = rel / 22;
+                std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+                if (idx >= 0 && idx < (int)impl_->search_results_.size()) {
+                    impl_->search_selected_ = idx;
+                    impl_->search_status_ = "Result selected; review the preview, then apply.";
+                }
+                return true;
+            }
+            return true;
+        }
+        if (e.type == SDL_MOUSEWHEEL) {
+            int mx, my; SDL_GetMouseState(&mx, &my);
+            SDL_Rect panel = centered_panel_(w, h, 760, 540);
+            int results_h = std::max(64, panel.h - 182 - 50 - 100);
+            SDL_Rect lr = { panel.x + 16, panel.y + 182, panel.w - 32, results_h };
+            if (mx >= lr.x && mx < lr.x + lr.w &&
+                my >= lr.y && my < lr.y + lr.h) {
+                size_t n = 0;
+                { std::lock_guard<std::mutex> lk(impl_->search_mutex_);
+                  n = impl_->search_results_.size(); }
+                int max_scroll = std::max(0, (int)n * 22 - lr.h);
+                impl_->search_scroll_ = std::clamp(impl_->search_scroll_ - e.wheel.y * 3,
+                                                   0, max_scroll / 22);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if (options_open) {
+        if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) {
+            options_open = false;
+            config.save(config_path_);
+            return true;
+        }
+        if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
+            SDL_Rect panel = centered_panel_(w, h, 480, 620);
+            int mx = e.button.x, my = e.button.y;
+            if (mx < panel.x || mx >= panel.x + panel.w ||
+                my < panel.y || my >= panel.y + panel.h) return true;
+            SDL_Rect close = {panel.x + panel.w - 74, panel.y + panel.h - 32, 58, 22};
+            if (mx >= close.x && mx < close.x + close.w &&
+                my >= close.y && my < close.y + close.h) {
+                options_open = false;
+                config.save(config_path_);
+                return true;
+            }
+            int rows_y = panel.y + 46;
+            if (my < rows_y || my >= rows_y + 13 * 32) return true;
+            int row = (my - rows_y) / 32;
+            if (row < 7) {
+                int minus_x = panel.x + panel.w - 72;
+                int plus_x = panel.x + panel.w - 38;
+                int delta = (mx >= minus_x && mx < minus_x + 26) ? -1
+                          : (mx >= plus_x && mx < plus_x + 26) ? 1 : 0;
+                if (delta == 0) return true;
+                switch (row) {
+                    case 0: config.x = std::clamp(config.x + delta * 10, -1000, 1000); break;
+                    case 1: config.y = std::clamp(config.y + delta * 10, -1000, 1000); break;
+                    case 2: config.width = std::clamp(config.width + delta * 20, 80, 2000); break;
+                    case 3: config.height = std::clamp(config.height + delta * 20, 60, 1600); break;
+                    case 4: config.font_size = std::clamp(config.font_size + delta, 8, 72); break;
+                    case 5: config.background_opacity = std::clamp(config.background_opacity + delta * 10, 0, 255); break;
+                    case 6: config.shadow_offset = std::clamp(config.shadow_offset + delta, 0, 12); break;
+                }
+            } else if (row == 7) {
+                static const char* alignments[] = {"left", "center", "right"};
+                auto it = std::find(std::begin(alignments), std::end(alignments), config.alignment);
+                size_t index = it == std::end(alignments) ? 1 : (size_t)(it - std::begin(alignments));
+                config.alignment = alignments[(index + 1) % std::size(alignments)];
+            } else if (row == 8) {
+                static const SDL_Color backgrounds[] = {
+                    {34, 34, 34, 255}, {12, 20, 30, 255},
+                    {24, 12, 28, 255}, {8, 28, 24, 255}
+                };
+                auto it = std::find_if(std::begin(backgrounds), std::end(backgrounds),
+                    [&](SDL_Color c) { return c.r == config.background_color.r &&
+                                              c.g == config.background_color.g &&
+                                              c.b == config.background_color.b; });
+                size_t index = it == std::end(backgrounds) ? 0 : (size_t)(it - std::begin(backgrounds));
+                config.background_color = backgrounds[(index + 1) % std::size(backgrounds)];
+            } else if (row == 9) config.show_shadow = !config.show_shadow;
+            else if (row == 10) config.auto_scroll = !config.auto_scroll;
+            else if (row == 11) config.dynamic_color = !config.dynamic_color;
+            else if (row == 12) config.dynamic_shadow = !config.dynamic_shadow;
+            config.save(config_path_);
+            if (app_) app_->needs_redraw = true;
+            return true;
+        }
+        return true;
+    }
+    if (!editor_open) return false;
+
+    SDL_Rect panel = centered_panel_(w, h, 800, 640);
+    SDL_Rect ed    = { panel.x + 8, panel.y + 76,
+                       panel.w - 16, panel.h - 76 - 40 };
+    const int EDITOR_FONT_SIZE = 12;
+    const int line_h = 20;
+
+    auto cursor_from_mouse_ = [&](int mx, int my) -> int {
+        if (mx < ed.x || mx >= ed.x + ed.w ||
+            my < ed.y || my >= ed.y + ed.h) return -1;
+        int line_in_view = (my - ed.y - 6) / line_h;
+        if (line_in_view < 0) line_in_view = 0;
+        int abs_line = line_in_view + impl_->scroll_;
+        if (abs_line < 0) abs_line = 0;
+        std::string line_text = get_line_text_(impl_->text_buf_, abs_line);
+        int rel_x = mx - (ed.x + 10);
+        if (rel_x < 0) rel_x = 0;
+        int col = x_to_col_(line_text, rel_x, EDITOR_FONT_SIZE, false);
+        int line_start = linecol_to_cursor_(impl_->text_buf_, abs_line, 0);
+        return linecol_to_cursor_(impl_->text_buf_, abs_line, col);
+    };
+
+    if (e.type == SDL_TEXTINPUT) {
+        on_text_input(e.text.text);
+        return true;
+    }
+
+    if (e.type == SDL_KEYDOWN) {
+        SDL_Keycode k = e.key.keysym.sym;
+        Uint16 mod    = e.key.keysym.mod;
+
+        if (k == SDLK_ESCAPE) {
+            if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
+                int s = sel_start_(impl_->cursor_, impl_->selection_anchor);
+                impl_->cursor_ = s;
+                impl_->selection_anchor = -1;
+            } else {
+                close_editor();
+            }
+            return true;
+        }
+        if (mod & KMOD_CTRL) {
+            if (k == SDLK_a) {
+                impl_->selection_anchor = 0;
+                impl_->cursor_ = (int)impl_->text_buf_.size();
+                return true;
+            }
+            if (k == SDLK_c) {
+                if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
+                    int s = sel_start_(impl_->cursor_, impl_->selection_anchor);
+                    int e2 = sel_end_(impl_->cursor_, impl_->selection_anchor);
+                    clipboard_set_text(impl_->text_buf_.substr(s, e2 - s));
+                }
+                return true;
+            }
+            if (k == SDLK_x) {
+                if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
+                    int s = sel_start_(impl_->cursor_, impl_->selection_anchor);
+                    int e2 = sel_end_(impl_->cursor_, impl_->selection_anchor);
+                    clipboard_set_text(impl_->text_buf_.substr(s, e2 - s));
+                    impl_->text_buf_.erase(s, e2 - s);
+                    impl_->cursor_ = s;
+                    impl_->selection_anchor = -1;
+                    impl_->dirty_ = true;
+                    impl_->last_edit_time_ = now_seconds();
+                }
+                return true;
+            }
+            if (k == SDLK_v) {
+                std::string txt = normalize_newlines(FileDialog::clipboard_text());
+                if (!txt.empty()) {
+                    if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
+                        int s = sel_start_(impl_->cursor_, impl_->selection_anchor);
+                        int e2 = sel_end_(impl_->cursor_, impl_->selection_anchor);
+                        impl_->text_buf_.erase(s, e2 - s);
+                        impl_->cursor_ = s;
+                        impl_->selection_anchor = -1;
+                    }
+                    impl_->text_buf_.insert(impl_->cursor_, txt);
+                    impl_->cursor_ += (int)txt.size();
+                    impl_->dirty_ = true;
+                    impl_->last_edit_time_ = now_seconds();
+                }
+                return true;
+            }
+            if (k == SDLK_s) { save_lyrics(false); return true; }
+            if (k == SDLK_t) { add_timestamp(); return true; }
+        }
+        if (k == SDLK_BACKSPACE) {
+            if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
+                int s = sel_start_(impl_->cursor_, impl_->selection_anchor);
+                int e2 = sel_end_(impl_->cursor_, impl_->selection_anchor);
+                impl_->text_buf_.erase(s, e2 - s);
+                impl_->cursor_ = s;
+                impl_->selection_anchor = -1;
+                impl_->dirty_ = true;
+                impl_->last_edit_time_ = now_seconds();
+            } else if (impl_->cursor_ > 0) {
+                int previous = utf8_prev_offset_(impl_->text_buf_, impl_->cursor_);
+                impl_->text_buf_.erase(previous, impl_->cursor_ - previous);
+                impl_->cursor_ = previous;
+                impl_->dirty_ = true;
+                impl_->last_edit_time_ = now_seconds();
+            }
+            return true;
+        }
+        if (k == SDLK_DELETE) {
+            if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
+                int s = sel_start_(impl_->cursor_, impl_->selection_anchor);
+                int e2 = sel_end_(impl_->cursor_, impl_->selection_anchor);
+                impl_->text_buf_.erase(s, e2 - s);
+                impl_->cursor_ = s;
+                impl_->selection_anchor = -1;
+                impl_->dirty_ = true;
+                impl_->last_edit_time_ = now_seconds();
+            } else if (impl_->cursor_ < (int)impl_->text_buf_.size()) {
+                int next = utf8_next_offset_(impl_->text_buf_, impl_->cursor_);
+                impl_->text_buf_.erase(impl_->cursor_, next - impl_->cursor_);
+                impl_->dirty_ = true;
+                impl_->last_edit_time_ = now_seconds();
+            }
+            return true;
+        }
+        if (k == SDLK_RETURN) {
+            if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
+                int s = sel_start_(impl_->cursor_, impl_->selection_anchor);
+                int e2 = sel_end_(impl_->cursor_, impl_->selection_anchor);
+                impl_->text_buf_.erase(s, e2 - s);
+                impl_->cursor_ = s;
+                impl_->selection_anchor = -1;
+            }
+            impl_->text_buf_.insert(impl_->cursor_, "\n");
+            impl_->cursor_++;
+            impl_->dirty_ = true;
+            impl_->last_edit_time_ = now_seconds();
+            return true;
+        }
+        if (k == SDLK_LEFT) {
+            if (mod & KMOD_SHIFT) {
+                if (impl_->selection_anchor < 0)
+                    impl_->selection_anchor = impl_->cursor_;
+                if (impl_->cursor_ > 0) impl_->cursor_--;
+            } else {
+                if (impl_->selection_anchor >= 0) {
+                    impl_->cursor_ = std::min(impl_->cursor_, impl_->selection_anchor);
+                    impl_->selection_anchor = -1;
+                } else if (impl_->cursor_ > 0) {
+                    impl_->cursor_ = utf8_prev_offset_(impl_->text_buf_, impl_->cursor_);
+                }
+            }
+            return true;
+        }
+        if (k == SDLK_RIGHT) {
+            if (mod & KMOD_SHIFT) {
+                if (impl_->selection_anchor < 0)
+                    impl_->selection_anchor = impl_->cursor_;
+                if (impl_->cursor_ < (int)impl_->text_buf_.size())
+                    impl_->cursor_++;
+            } else {
+                if (impl_->selection_anchor >= 0) {
+                    impl_->cursor_ = std::max(impl_->cursor_, impl_->selection_anchor);
+                    impl_->selection_anchor = -1;
+                } else if (impl_->cursor_ < (int)impl_->text_buf_.size()) {
+                    impl_->cursor_ = utf8_next_offset_(impl_->text_buf_, impl_->cursor_);
+                }
+            }
+            return true;
+        }
+        if (k == SDLK_UP || k == SDLK_DOWN) {
+            int line, col;
+            cursor_to_linecol_(impl_->text_buf_, impl_->cursor_, line, col);
+            if (mod & KMOD_SHIFT) {
+                if (impl_->selection_anchor < 0)
+                    impl_->selection_anchor = impl_->cursor_;
+            } else {
+                impl_->selection_anchor = -1;
+            }
+            if (k == SDLK_UP)  line--;
+            if (k == SDLK_DOWN) line++;
+            impl_->cursor_ = linecol_to_cursor_(impl_->text_buf_, line, col);
+            return true;
+        }
+        if (k == SDLK_HOME) {
+            int line, col;
+            cursor_to_linecol_(impl_->text_buf_, impl_->cursor_, line, col);
+            if (mod & KMOD_SHIFT && impl_->selection_anchor < 0)
+                impl_->selection_anchor = impl_->cursor_;
+            else if (!(mod & KMOD_SHIFT))
+                impl_->selection_anchor = -1;
+            impl_->cursor_ = linecol_to_cursor_(impl_->text_buf_, line, 0);
+            return true;
+        }
+        if (k == SDLK_END) {
+            int line, col;
+            cursor_to_linecol_(impl_->text_buf_, impl_->cursor_, line, col);
+            if (mod & KMOD_SHIFT && impl_->selection_anchor < 0)
+                impl_->selection_anchor = impl_->cursor_;
+            else if (!(mod & KMOD_SHIFT))
+                impl_->selection_anchor = -1;
+            impl_->cursor_ = linecol_to_cursor_(impl_->text_buf_, line, 99999);
+            return true;
+        }
+        return true;
+    }
+
+    if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
+        int mx = e.button.x, my = e.button.y;
+        if (mx < panel.x || mx >= panel.x + panel.w ||
+            my < panel.y || my >= panel.y + panel.h) {
+            return true;
+        }
+        SDL_Rect tb2 = { panel.x, panel.y + 34, panel.w, 34 };
+        if (impl_->tag_menu_open_) {
+            const char* tag_labs[] = {"+ TS", "[MelRoms]", "-5s", "+5s", "Search", "DeDupe", "Options", "Tags v"};
+            int tag_x = panel.x + 8;
+            for (int i = 0; i < 7; ++i) {
+                int tw, th; g_fonts.measure(tag_labs[i], 12, false, tw, th);
+                tag_x += tw + 16 + 6;
+            }
+            int menu_w = 150, row_h = 22;
+            int menu_x = std::min(tag_x, panel.x + panel.w - menu_w - 4);
+            SDL_Rect menu = {menu_x, tb2.y + tb2.h, menu_w,
+                             (int)LYRICS_SECTION_TAGS.size() * row_h + 8};
+            if (mx >= menu.x && mx < menu.x + menu.w &&
+                my >= menu.y + 4 && my < menu.y + menu.h - 4) {
+                size_t index = (size_t)((my - menu.y - 4) / row_h);
+                if (index < LYRICS_SECTION_TAGS.size()) {
+                    int line_start = impl_->cursor_;
+                    while (line_start > 0 && impl_->text_buf_[line_start - 1] != '\n') line_start--;
+                    int line_end = impl_->cursor_;
+                    while (line_end < (int)impl_->text_buf_.size() && impl_->text_buf_[line_end] != '\n') line_end++;
+                    std::string line = impl_->text_buf_.substr(line_start, line_end - line_start);
+                    static const std::regex timestamp_prefix(R"(^\[\d+:\d+(?:\.\d+)?\]\s*)");
+                    static const std::regex section_prefix(R"(^\[(?:intro|verse|pre-chorus|chorus|refrain|bridge|instrumental|solo|breakdown|build|drop|outro|spoken|ad-lib)\]\s*)", std::regex::icase);
+                    std::smatch match;
+                    std::string timestamp;
+                    if (std::regex_search(line, match, timestamp_prefix) && match.position() == 0) {
+                        timestamp = match.str();
+                        line.erase(0, match.length());
+                    }
+                    if (std::regex_search(line, match, section_prefix) && match.position() == 0)
+                        line.erase(0, match.length());
+                    std::string tag = "[" + LYRICS_SECTION_TAGS[index] + "] ";
+                    std::string updated = timestamp + tag + line;
+                    impl_->text_buf_.replace(line_start, line_end - line_start, updated);
+                    impl_->cursor_ = line_start + (int)timestamp.size() + (int)tag.size();
+                    impl_->selection_anchor = -1;
+                    impl_->dirty_ = true;
+                    impl_->last_edit_time_ = now_seconds();
+                    sync_lyrics_from_text();
+                }
+                impl_->tag_menu_open_ = false;
+                return true;
+            }
+            impl_->tag_menu_open_ = false;
+        }
+        int bx = panel.x + 8;
+        const char* labs[] = {"+ TS", "[MelRoms]", "-5s", "+5s", "Search", "DeDupe", "Options", "Tags v"};
+        for (int i = 0; i < 8; ++i) {
+            int tw, th; g_fonts.measure(labs[i], 12, false, tw, th);
+            SDL_Rect rr = { bx, tb2.y + 6, tw + 16, 22 };
+            if (mx >= rr.x && mx < rr.x + rr.w &&
+                my >= rr.y && my < rr.y + rr.h) {
+                switch (i) {
+                    case 0: add_timestamp(); break;
+                    case 1: wrap_melroms(); break;
+                    case 2: if (app_) app_->skip_seconds(-5); break;
+                    case 3: if (app_) app_->skip_seconds(5); break;
+                    case 4: open_search(); break;
+                    case 5: dedupe_lyrics(); break;
+                    case 6: open_options(); break;
+                    case 7: impl_->tag_menu_open_ = true; break;
+                }
+                return true;
+            }
+            bx += rr.w + 6;
+        }
+        {
+            int tw, th; g_fonts.measure("Save", 12, true, tw, th);
+            SDL_Rect rr = { panel.x + panel.w - tw - 24, tb2.y + 6, tw + 16, 22 };
+            if (mx >= rr.x && mx < rr.x + rr.w &&
+                my >= rr.y && my < rr.y + rr.h) {
+                save_lyrics(false);
+                return true;
+            }
+        }
+        int new_cursor = cursor_from_mouse_(mx, my);
+        if (new_cursor >= 0) {
+            Uint16 mod = SDL_GetModState();
+            if (mod & KMOD_SHIFT) {
+                if (impl_->selection_anchor < 0)
+                    impl_->selection_anchor = impl_->cursor_;
+                impl_->cursor_ = new_cursor;
+            } else {
+                impl_->cursor_ = new_cursor;
+                impl_->selection_anchor = -1;
+            }
+            impl_->mouse_selecting = true;
+            impl_->cursor_visible  = true;
+            return true;
+        }
+        return true;
+    }
+    if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1) {
+        impl_->mouse_selecting = false;
+        return true;
+    }
+    if (e.type == SDL_MOUSEMOTION) {
+        if (impl_->mouse_selecting) {
+            int new_cursor = cursor_from_mouse_(e.motion.x, e.motion.y);
+            if (new_cursor >= 0) {
+                if (impl_->selection_anchor < 0)
+                    impl_->selection_anchor = impl_->cursor_;
+                impl_->cursor_ = new_cursor;
+                impl_->cursor_visible = true;
+            }
+            return true;
+        }
+        return true;
+    }
+    if (e.type == SDL_MOUSEWHEEL) {
+        int mx, my; SDL_GetMouseState(&mx, &my);
+        if (mx >= panel.x && mx < panel.x + panel.w &&
+            my >= panel.y && my < panel.y + panel.h) {
+            impl_->scroll_ -= e.wheel.y * 3;
+            if (impl_->scroll_ < 0) impl_->scroll_ = 0;
+            int total = 1;
+            for (char c : impl_->text_buf_) if (c == '\n') total++;
+            int visible = ed.h / line_h - 1;
+            if (visible < 1) visible = 1;
+            int max_s = std::max(0, total - visible);
+            if (impl_->scroll_ > max_s) impl_->scroll_ = max_s;
+        }
+        return true;
+    }
+    return true;
+}
+
+void LyricsEditor::on_text_input(const std::string& utf8) {
+    if (search_open) {
+        if (impl_->search_focus == 0) impl_->search_artist_ += utf8;
+        else                          impl_->search_song_   += utf8;
+        return;
+    }
+    if (editor_open) {
+        if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
+            int s = sel_start_(impl_->cursor_, impl_->selection_anchor);
+            int e2 = sel_end_(impl_->cursor_, impl_->selection_anchor);
+            impl_->text_buf_.erase(s, e2 - s);
+            impl_->cursor_ = s;
+            impl_->selection_anchor = -1;
+        }
+        impl_->text_buf_.insert(impl_->cursor_, utf8);
+        impl_->cursor_ += (int)utf8.size();
+        impl_->dirty_ = true;
+        impl_->last_edit_time_ = now_seconds();
+        impl_->cursor_visible  = true;
+    }
+}
+
+
+
+
+struct PropertiesEditor::Impl {
+    std::vector<Field> basic;
+    std::vector<Field> extended;
+    std::vector<Field> custom;
+    std::string file_path;
+    int  tab = 0;
+    int  scroll = 0;
+    int  focus_field = -1;
+    std::vector<uint8_t> cover_bytes;
+    SDL_Texture* cover_tex = nullptr;
+    std::string status;
+    ~Impl() { if (cover_tex) SDL_DestroyTexture(cover_tex); }
+};
+
+PropertiesEditor::PropertiesEditor() : impl_(new Impl) {}
+PropertiesEditor::~PropertiesEditor() = default;
+
+static void read_props_(PropertiesEditor::Impl* I, const std::string& path) {
+    I->basic.clear(); I->extended.clear(); I->custom.clear();
+    I->file_path = path;
+    if (I->cover_tex) { SDL_DestroyTexture(I->cover_tex); I->cover_tex = nullptr; }
+    I->cover_bytes.clear();
+
+#ifdef _WIN32
+    std::wstring wp = u8_to_w_(path);
+    TagLib::FileRef f(wp.c_str());
+#else
+    TagLib::FileRef f(path.c_str());
+#endif
+    std::string sz = format_size((int64_t)fs::file_size(U8P_(path)));
+    auto add = [&](std::vector<PropertiesEditor::Field>& v,
+                   const std::string& label, const std::string& key,
+                   const std::string& val) {
+        v.push_back({label, key, val});
+    };
+    std::string title, artist, album, date, genre, track, disc;
+    if (!f.isNull() && f.tag()) {
+        auto t = f.tag();
+        title  = t->title().to8Bit(true);
+        artist = t->artist().to8Bit(true);
+        album  = t->album().to8Bit(true);
+        genre  = t->genre().to8Bit(true);
+        date   = std::to_string(t->year());
+        if (t->track() > 0) track = std::to_string(t->track());
+    }
+    add(I->basic, "Title:",  "TITLE",  title);
+    add(I->basic, "Artist:", "ARTIST", artist);
+    add(I->basic, "Album:",  "ALBUM",  album);
+    add(I->basic, "Year:",   "DATE",   date);
+    add(I->basic, "Genre:",  "GENRE",  genre);
+    add(I->basic, "Track:",  "TRACKNUMBER", track);
+    add(I->basic, "Disc:",   "DISCNUMBER",  disc);
+
+    if (!f.isNull() && f.file()) {
+        auto pm = f.file()->properties();
+        auto get = [&](const std::string& k) -> std::string {
+            auto it = pm.find(k);
+            if (it == pm.end()) return "";
+            if (it->second.isEmpty()) return "";
+            return it->second.front().to8Bit(true);
+        };
+        add(I->extended, "Composer:",       "COMPOSER",     get("COMPOSER"));
+        add(I->extended, "Conductor:",      "CONDUCTOR",    get("CONDUCTOR"));
+        add(I->extended, "Album Artist:",   "ALBUMARTIST",  get("ALBUMARTIST"));
+        add(I->extended, "Lyricist:",       "LYRICIST",     get("LYRICIST"));
+        add(I->extended, "Copyright:",      "COPYRIGHT",    get("COPYRIGHT"));
+        add(I->extended, "Encoder:",        "ENCODEDBY",    get("ENCODEDBY"));
+        add(I->extended, "Comment:",        "COMMENT",      get("COMMENT"));
+        add(I->extended, "Publisher:",      "LABEL",        get("LABEL"));
+        add(I->extended, "BPM:",            "BPM",          get("BPM"));
+        add(I->extended, "ISRC:",           "ISRC",         get("ISRC"));
+        add(I->extended, "Mood:",           "MOOD",         get("MOOD"));
+        add(I->extended, "Media:",          "MEDIA",        get("MEDIA"));
+        add(I->extended, "Catalog #:",      "CATALOGNUMBER",get("CATALOGNUMBER"));
+        add(I->extended, "Release Country:", "RELEASECOUNTRY", get("RELEASECOUNTRY"));
+        add(I->extended, "Album Sort:",     "ALBUMSORT",    get("ALBUMSORT"));
+        add(I->extended, "Artist Sort:",    "ARTISTSORT",   get("ARTISTSORT"));
+        add(I->extended, "Title Sort:",     "TITLESORT",    get("TITLESORT"));
+        add(I->extended, "Composer Sort:",  "COMPOSERSORT", get("COMPOSERSORT"));
+        add(I->extended, "Disc Subtitle:",  "DISCSUBTITLE", get("DISCSUBTITLE"));
+        add(I->extended, "Remixer:",        "REMIXER",      get("REMIXER"));
+        add(I->extended, "Grouping:",       "GROUPING",     get("GROUPING"));
+        add(I->extended, "Compilation:",    "COMPILATION",  get("COMPILATION"));
+    }
+    I->status = "File: " + path + "   (" + sz + ")";
+}
+
+void PropertiesEditor::open(const std::string& file_path) {
+    if (!fs::exists(U8P_(file_path))) { impl_->status = "File not found"; return; }
+    read_props_(impl_.get(), file_path);
+    open_ = true;
+}
+
+void PropertiesEditor::close() { open_ = false; }
+
+static void save_props_(PropertiesEditor::Impl* I) {
+    if (I->file_path.empty()) return;
+#ifdef _WIN32
+    std::wstring wp = u8_to_w_(I->file_path);
+    TagLib::FileRef f(wp.c_str());
+#else
+    TagLib::FileRef f(I->file_path.c_str());
+#endif
+    if (f.isNull()) return;
+    auto t = f.tag();
+    if (!t) return;
+    for (auto& b : I->basic) {
+        std::string v = b.value;
+        if      (b.key == "TITLE")  t->setTitle(TagLib::String(v, TagLib::String::UTF8));
+        else if (b.key == "ARTIST") t->setArtist(TagLib::String(v, TagLib::String::UTF8));
+        else if (b.key == "ALBUM")  t->setAlbum(TagLib::String(v, TagLib::String::UTF8));
+        else if (b.key == "GENRE")  t->setGenre(TagLib::String(v, TagLib::String::UTF8));
+        else if (b.key == "DATE")   { try { t->setYear(std::stoi(v)); } catch (...) {} }
+        else if (b.key == "TRACKNUMBER") { try { t->setTrack(std::stoi(v)); } catch (...) {} }
+    }
+    auto pm = f.file()->properties();
+    for (auto& e : I->extended) {
+        TagLib::StringList lst;
+        lst.append(TagLib::String(e.value, TagLib::String::UTF8));
+        pm.replace(e.key.c_str(), lst);
+    }
+    for (auto& c : I->custom) {
+        TagLib::StringList lst;
+        lst.append(TagLib::String(c.value, TagLib::String::UTF8));
+        pm.replace(c.key.c_str(), lst);
+    }
+    f.file()->setProperties(pm);
+    f.save();
+    I->status = "Saved.";
+}
+
+void PropertiesEditor::draw(SDL_Renderer* r, int w, int h) {
+    if (!open_) return;
+    SDL_Rect panel = { (w - 820) / 2, (h - 700) / 2, 820, 700 };
+    draw_fill_rect(r, panel, {15, 15, 20, 245});
+    draw_outline_rect(r, panel, THEME.accent, 1);
+
+    SDL_Rect tb = { panel.x, panel.y, panel.w, 34 };
+    draw_fill_rect(r, tb, {26, 26, 30, 255});
+    g_fonts.render(r, "Edit Properties - " + basename_no_ext(impl_->file_path),
+                   panel.x + 12, panel.y + 8, THEME.nowplaying, 13, true);
+
+    const char* tabs[] = {"Basic Info", "Extended Tags", "Cover Art"};
+    int tx = panel.x + 12;
+    for (int i = 0; i < 3; ++i) {
+        int tw, th; g_fonts.measure(tabs[i], 12, false, tw, th);
+        SDL_Rect tr = { tx, panel.y + 40, tw + 20, 24 };
+        SDL_Color bg = (impl_->tab == i) ? SDL_Color{60,40,80,255} : SDL_Color{30,30,40,255};
+        draw_fill_rect(r, tr, bg);
+        g_fonts.render(r, tabs[i], tr.x + 10, tr.y + 5,
+                       impl_->tab == i ? THEME.nowplaying : THEME.text, 12, false);
+        tx += tr.w + 4;
+    }
+
+    int y = panel.y + 80;
+    auto draw_rows = [&](std::vector<PropertiesEditor::Field>& rows) {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            int ry = y + (int)i * 26 - impl_->scroll * 26;
+            if (ry < panel.y + 76 || ry > panel.y + panel.h - 60) continue;
+            g_fonts.render(r, rows[i].label, panel.x + 20, ry + 4, THEME.text, 12, false);
+            SDL_Rect fr = { panel.x + 180, ry, panel.w - 200, 24 };
+            SDL_Color bg = (impl_->focus_field == (int)i) ? SDL_Color{60,40,80,255}
+                                                          : SDL_Color{30,30,40,255};
+            draw_fill_rect(r, fr, bg);
+            draw_outline_rect(r, fr, {60,60,70,255}, 1);
+            g_fonts.render(r, rows[i].value, fr.x + 6, fr.y + 5, THEME.text, 12, false);
+        }
+    };
+    if      (impl_->tab == 0) draw_rows(impl_->basic);
+    else if (impl_->tab == 1) draw_rows(impl_->extended);
+    else {
+        SDL_Rect cr = { panel.x + 20, y, 300, 300 };
+        draw_fill_rect(r, cr, {30,30,40,255});
+        if (impl_->cover_tex) {
+            SDL_Rect dst = { cr.x + 50, cr.y + 50, 200, 200 };
+            SDL_RenderCopy(r, impl_->cover_tex, nullptr, &dst);
+        } else {
+            g_fonts.render(r, "(no cover art)", cr.x + 90, cr.y + 140,
+                           THEME.text_dim, 12, false);
+        }
+        SDL_Rect b1 = { cr.x, cr.y + 320, 140, 26 };
+        draw_fill_rect(r, b1, {42,42,62,255});
+        g_fonts.render(r, "Select Cover...", b1.x + 8, b1.y + 6, THEME.nowplaying, 12, false);
+        SDL_Rect b2 = { cr.x + 160, cr.y + 320, 140, 26 };
+        draw_fill_rect(r, b2, {42,42,62,255});
+        g_fonts.render(r, "Clear Cover", b2.x + 8, b2.y + 6, {255,107,107,255}, 12, false);
+    }
+
+    g_fonts.render(r, impl_->status, panel.x + 20, panel.y + panel.h - 34,
+                   THEME.text_dim, 11, false);
+
+    SDL_Rect save_btn = { panel.x + panel.w - 220, panel.y + panel.h - 40, 100, 28 };
+    draw_fill_rect(r, save_btn, {42,42,62,255});
+    g_fonts.render(r, "Save", save_btn.x + 20, save_btn.y + 6, {0,255,136,255}, 12, true);
+
+    SDL_Rect close_btn = { panel.x + panel.w - 110, panel.y + panel.h - 40, 100, 28 };
+    draw_fill_rect(r, close_btn, {42,42,62,255});
+    g_fonts.render(r, "Close", close_btn.x + 26, close_btn.y + 6, THEME.text, 12, false);
+}
+
+bool PropertiesEditor::handle_event(const SDL_Event& e, int w, int h) {
+    if (!open_) return false;
+    if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) {
+        close(); return true;
+    }
+    if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
+        int mx = e.button.x, my = e.button.y;
+        SDL_Rect panel = { (w - 820) / 2, (h - 700) / 2, 820, 700 };
+        if (mx < panel.x || mx > panel.x + panel.w ||
+            my < panel.y || my > panel.y + panel.h) {
+            close(); return true;
+        }
+        int tx = panel.x + 12;
+        const char* tabs[] = {"Basic Info", "Extended Tags", "Cover Art"};
+        for (int i = 0; i < 3; ++i) {
+            int tw, th; g_fonts.measure(tabs[i], 12, false, tw, th);
+            SDL_Rect tr = { tx, panel.y + 40, tw + 20, 24 };
+            if (mx >= tr.x && mx < tr.x + tr.w && my >= tr.y && my < tr.y + tr.h) {
+                impl_->tab = i; impl_->scroll = 0; return true;
+            }
+            tx += tr.w + 4;
+        }
+        SDL_Rect save_btn = { panel.x + panel.w - 220, panel.y + panel.h - 40, 100, 28 };
+        if (mx >= save_btn.x && mx < save_btn.x + save_btn.w &&
+            my >= save_btn.y && my < save_btn.y + save_btn.h) {
+            save_props_(impl_.get()); return true;
+        }
+        SDL_Rect close_btn = { panel.x + panel.w - 110, panel.y + panel.h - 40, 100, 28 };
+        if (mx >= close_btn.x && mx < close_btn.x + close_btn.w &&
+            my >= close_btn.y && my < close_btn.y + close_btn.h) {
+            close(); return true;
+        }
+        if (impl_->tab == 2) {
+            SDL_Rect cr = { panel.x + 20, panel.y + 80, 300, 300 };
+            SDL_Rect b1 = { cr.x, cr.y + 320, 140, 26 };
+            if (mx >= b1.x && mx < b1.x + b1.w && my >= b1.y && my < b1.y + b1.h) {
+                std::string path = FileDialog::open_file("Select Cover Image",
+                    "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0All\0*.*\0");
+                if (!path.empty()) {
+                    try {
+                        std::ifstream ff(path, std::ios::binary);
+                        impl_->cover_bytes.assign(std::istreambuf_iterator<char>(ff), {});
+                        SDL_RWops* rw = SDL_RWFromConstMem(impl_->cover_bytes.data(),
+                                                          (int)impl_->cover_bytes.size());
+                        SDL_Surface* s = IMG_Load_RW(rw, 1);
+                        if (s) {
+                            if (impl_->cover_tex) SDL_DestroyTexture(impl_->cover_tex);
+                            impl_->cover_tex = SDL_CreateTextureFromSurface(g_renderer, s);
+                            SDL_FreeSurface(s);
+                        }
+                    } catch (...) {}
+                }
+                return true;
+            }
+            SDL_Rect b2 = { cr.x + 160, cr.y + 320, 140, 26 };
+            if (mx >= b2.x && mx < b2.x + b2.w && my >= b2.y && my < b2.y + b2.h) {
+                if (impl_->cover_tex) {
+                    SDL_DestroyTexture(impl_->cover_tex);
+                    impl_->cover_tex = nullptr;
+                }
+                impl_->cover_bytes.clear();
+                return true;
+            }
+        }
+        return true;
+    }
+    if (e.type == SDL_MOUSEWHEEL) {
+        impl_->scroll -= e.wheel.y;
+        if (impl_->scroll < 0) impl_->scroll = 0;
+        return true;
+    }
+    return true;
+}
+
+void PropertiesEditor::on_text_input(const std::string& utf8) {
+    if (impl_->focus_field < 0) return;
+    auto& rows = (impl_->tab == 0) ? impl_->basic : impl_->extended;
+    if (impl_->focus_field < (int)rows.size()) {
+        rows[impl_->focus_field].value += utf8;
+    }
+}
+
+
+
+
+void Preferences::set_defaults() {
+    auto kb = [](int key, int mods=0){
+        Keybind k; k.key=key; k.mods=mods; k.used=true; return k;
+    };
+    keybinds.clear();
+    keybinds["play_pause"]           = kb(SDLK_SPACE);
+    keybinds["next_track"]           = kb(SDLK_n);
+    keybinds["prev_track"]           = kb(SDLK_p);
+    keybinds["volume_up"]            = kb(SDLK_UP);
+    keybinds["volume_down"]          = kb(SDLK_DOWN);
+    keybinds["skip_forward"]         = kb(SDLK_RIGHT);
+    keybinds["skip_backward"]        = kb(SDLK_LEFT);
+    keybinds["toggle_visualizer"]    = kb(SDLK_v, KMOD_CTRL);
+    keybinds["toggle_search"]        = kb(SDLK_f, KMOD_CTRL);
+    keybinds["add_timestamp"]        = kb(SDLK_t, KMOD_CTRL);
+    keybinds["toggle_video_display"] = kb(SDLK_m, KMOD_CTRL);
+    visualizer_fps = 60;
+}
+void Preferences::load_config() {
+    std::string home = get_env("USERPROFILE");
+    if (home.empty()) home = get_env("HOME");
+    if (home.empty()) home = ".";
+    config_path = join_path(home, ".melroms_config.json");
+    set_defaults();
+    try {
+        if (!fs::exists(config_path)) { save_config(); return; }
+        std::ifstream f(config_path);
+        json j; f >> j;
+        for (auto& [k, v] : j.items()) {
+            if (k == "youtube_download_folder") {
+                yt_folder = v.get<std::string>();
+                continue;
+            }
+            if (k == "library_path") {
+                library_path = v.get<std::string>();
+                continue;
+            }
+            if (k == "cookies_path") {
+                cookies_path = v.get<std::string>();
+                continue;
+            }
+            if (k == "visualizer_fps") {
+                if (v.is_number_integer()) {
+                    int fps = v.get<int>();
+                    if (fps == 0 || fps == 30 || fps == 60 || fps == 90 ||
+                        fps == 120 || fps == 180) visualizer_fps = fps;
+                }
+                continue;
+            }
+            if (!keybinds.count(k)) continue;
+            if (v.is_array() && v.size() == 2) {
+                keybinds[k].key  = v[0].get<int>();
+                keybinds[k].mods = v[1].get<int>();
+            } else if (v.is_number_integer()) {
+                keybinds[k].key = v.get<int>();
+                keybinds[k].mods = 0;
+            }
+        }
+    } catch (...) { set_defaults(); }
+}
+void Preferences::save_config() {
+    try {
+        json j;
+        for (auto& [k, v] : keybinds) {
+            if (v.mods) j[k] = json::array({v.key, v.mods});
+            else        j[k] = v.key;
+        }
+        if (!yt_folder.empty())      j["youtube_download_folder"] = yt_folder;
+        if (!library_path.empty())   j["library_path"] = library_path;
+        if (!cookies_path.empty())   j["cookies_path"] = cookies_path;
+        j["visualizer_fps"] = visualizer_fps;
+        std::ofstream f(config_path);
+        f << j.dump(2);
+    } catch (...) {}
+}
+std::string Preferences::key_name(const Keybind& k) const {
+    std::string s;
+    if (k.mods & KMOD_CTRL)  s += "Ctrl+";
+    if (k.mods & KMOD_SHIFT) s += "Shift+";
+    if (k.mods & KMOD_ALT)   s += "Alt+";
+    const char* nm = SDL_GetKeyName(k.key);
+    s += (nm && *nm) ? nm : "?";
+    return s;
+}
+bool Preferences::matches(const std::string& action, int key, int mods) const {
+    auto it = keybinds.find(action);
+    if (it == keybinds.end()) return false;
+    auto& b = it->second;
+    if (b.key != key) return false;
+    int need = b.mods;
+    int got  = mods & (KMOD_CTRL | KMOD_SHIFT | KMOD_ALT);
+    return need == got;
+}
