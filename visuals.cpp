@@ -12,6 +12,10 @@ static SDL_Texture* make_scratch(SDL_Renderer* r, int w, int h) {
     if (w < 1) w = 1; if (h < 1) h = 1;
     return SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, w, h);
 }
+static float hash_f(int i) {
+    float s = std::sin(i * 12.9898f) * 43758.5453f;
+    return s - std::floor(s);
+}
 static void draw_text_alpha(SDL_Renderer* r, TTF_Font* font,
                             const std::string& text, SDL_Color col,
                             int x, int y, Uint8 alphaMod = 255) {
@@ -200,6 +204,13 @@ struct WatchdogsVisualizer::Impl {
     double last_simulation_time = 0.0;
     float frame_dt = 1.0f / 60.0f;
     float audio_level = 0.0f;
+    float bass_env = 0.0f, mid_env = 0.0f, treble_env = 0.0f, kick = 0.0f;
+    float bass_avg = 0.0f;
+    float hue_shift = 0.0f;
+    float spin = 0.0f;
+    float road_dist = 0.0f;
+    std::vector<std::array<float,3>> impacts;
+    float frog_x = 0, frog_y = 0, frog_t = 0; int frog_lane = -1; float frog_splat = 0;
     std::array<float, 5> cradle_angles{};
     std::array<float, 5> cradle_velocities{};
     bool cradle_initialized = false;
@@ -434,6 +445,21 @@ void WatchdogsVisualizer::set_audio_level(float level, float bass_level) {
     impl_->audio_level += (target - impl_->audio_level) * response;
 }
 
+void WatchdogsVisualizer::set_audio_bands(float bass, float mid, float treble) {
+    Impl& I = *impl_;
+    auto env = [](float& e, float v) {
+        e += (v - e) * (v > e ? 0.6f : 0.12f);
+    };
+    float b = std::clamp(bass * 5.0f * sensitivity, 0.0f, 1.0f);
+    float m = std::clamp(mid * 5.0f * sensitivity, 0.0f, 1.0f);
+    float t = std::clamp(treble * 7.0f * sensitivity, 0.0f, 1.0f);
+    env(I.bass_env, b); env(I.mid_env, m); env(I.treble_env, t);
+    // kick = bass jump above its slow running average
+    I.bass_avg += (b - I.bass_avg) * 0.04f;
+    float jump = b - I.bass_avg - 0.12f;
+    I.kick = std::max(I.kick * 0.82f, jump > 0 ? std::min(1.0f, jump * 3.0f) : 0.0f);
+}
+
 void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
     Impl& I = *impl_;
     if (!I.buffer || I.buf_w != rect.w || I.buf_h != rect.h) {
@@ -447,6 +473,7 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         I.last_simulation_time = 0.0;
     }
     if (!I.buffer) return;
+    SDL_SetTextureAlphaMod(I.buffer, (Uint8)std::clamp((int)(opacity * 255.0f), 0, 255));
     double frame_time = now_seconds();
     if (I.fps_limit > 0 && I.last_frame_time > 0.0 &&
         frame_time - I.last_frame_time < 1.0 / I.fps_limit) {
@@ -466,6 +493,9 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
     SDL_RenderClear(r);
 
     I.time += I.frame_dt;
+    const float BASS = I.bass_env, MID = I.mid_env, TREB = I.treble_env, KICK = I.kick;
+    I.hue_shift += I.frame_dt * (0.02f + TREB * 0.25f);
+    I.spin += I.frame_dt * (0.3f + BASS * 1.2f + KICK * 1.5f);
     int W = rect.w, H = rect.h;
     int v = I.current_variant;
     if (v != I.last_variant) { I.reset_particles(); I.last_variant = v; }
@@ -502,26 +532,38 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         }
     } break;
     case 3: {
-        if ((int)I.matrix_drops.size() < 40)
-            I.matrix_drops.push_back({ (float)rand_int(0,W), (float)rand_int(0,H), 0, 0,0,0, 1,0, rand_float(2,5) });
-        static const char* charset = "01$#@!%&*";
-        for (auto& d : I.matrix_drops) {
-            d.y += d.size;
-            if (d.y > H) d.y = 0;
-            char ch = charset[rand_int(0, 8)];
-            SDL_Texture* t = I.cached_text(r, ch, 12, 0, 255, 0);
-            if (t) { int tw, th; SDL_QueryTexture(t, nullptr, nullptr, &tw, &th);
-                     SDL_Rect dst = { (int)d.x, (int)d.y, tw, th }; SDL_RenderCopy(r, t, nullptr, &dst); }
+        for (int band = 0; band < 5; ++band) {
+            float hue = std::fmod(0.33f + band * 0.09f + I.hue_shift * 0.4f, 1.0f);
+            SDL_Color base = hsv_to_rgb(hue, 0.75f, 1.0f);
+            float amp = H * (0.12f + 0.10f * BASS);
+            for (int x = 0; x < W; x += 3) {
+                float ph = x * 0.011f + I.time * (0.5f + band * 0.13f) + band * 1.7f;
+                float y0 = H * (0.30f + band * 0.07f)
+                         + std::sin(ph) * amp
+                         + std::sin(x * 0.029f - I.time * 0.9f + band) * H * 0.04f * (0.4f + MID);
+                float len = H * (0.18f + 0.22f * MID + 0.12f * KICK)
+                          * (0.6f + 0.4f * std::sin(x * 0.02f + I.time + band));
+                for (int k = 0; k < (int)len; k += 4) {
+                    float f = 1.0f - k / len;
+                    Uint8 a = (Uint8)std::clamp((int)(f * f * 120), 0, 255);
+                    draw_fill_rect(r, {x, (int)y0 + k, 3, 4}, {base.r, base.g, base.b, a});
+                }
+            }
+        }
+        for (int i = 0; i < 40; ++i) {
+            float tw = 0.4f + 0.6f * std::abs(std::sin(I.time * 1.3f + i * 2.1f));
+            Uint8 b = (Uint8)(120 + 135 * tw * (0.5f + TREB));
+            draw_fill_rect(r, {(i * 977) % std::max(1, W), (i * 389) % std::max(1, H / 2), 2, 2}, {b, b, b, 255});
         }
     } break;
     case 4: {
         for (size_t i = 0; i < I.moon_arc.size(); ++i)
             draw_text_alpha(r, g_fonts.font(12,false,true), I.moon_arc[i],
                             {40,60,120,255}, W - 450, H - 120 + (int)i*12, 255);
-        if (rand_float(0,1) > 0.94f) {
+        if (rand_float(0,1) > 0.94f - BASS * 0.12f - KICK * 0.2f) {
             VisualizerP c;
             c.x = (float)rand_int(0, W/2); c.y = -20;
-            c.vx = rand_float(5,9); c.vy = rand_float(3,6);
+            c.vx = rand_float(5,9) * (1.0f + BASS * 0.8f); c.vy = rand_float(3,6) * (1.0f + BASS * 0.8f);
             c.r = 200; c.g = 230; c.b = 255; c.size = 8;
             I.comets.push_back(c);
         }
@@ -824,9 +866,12 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         draw_filled_circle(r, cx, cy, 4 + (int)(I.audio_level * 5.0f), THEME.text);
     } break;
     case 14: {
-        if (I.supernova.empty()) { VisualizerP s; s.f1 = 1.0f; I.supernova.push_back(s); }
-        if (rand_float(0,1) > 0.92f) {
-            for (int i = 0; i < rand_int(1,4); ++i) {
+        static double meteor_next = 0.0;
+        meteor_next -= I.frame_dt;
+        if (meteor_next <= 0.0 && I.meteors.size() < 12) {
+            meteor_next = rand_float(0.22f, 0.5f) / (1.0f + BASS * 1.5f + KICK);
+            int spawn_n = 1 + (KICK > 0.5f ? 1 : 0);
+            for (int i = 0; i < spawn_n; ++i) {
                 int gv = rand_int(0,2);
                 SDL_Color mc = (gv==0)? SDL_Color{255,215,0,255}
                              : (gv==1)? SDL_Color{255,200,50,255}
@@ -844,13 +889,23 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
                 I.meteors.push_back(m);
             }
         }
+        const float meteor_speed = 1.0f + BASS * 1.6f + KICK * 0.8f;
+        auto wave_y = [&](float x) {
+            float y = H * 0.84f + std::sin(x * 0.02f + I.time * 2.0f) * H * 0.025f * (1.0f + BASS * 2.0f)
+                    + std::sin(x * 0.007f - I.time * 1.3f) * H * 0.02f;
+            for (auto& im : I.impacts) {
+                float d = std::abs(x - im[0]);
+                y -= im[2] * std::sin(d * 0.05f - im[1] * 10.0f) * std::exp(-d * 0.012f) * std::exp(-im[1] * 2.0f) * H * 0.06f;
+            }
+            return y;
+        };
         for (auto it = I.meteors.begin(); it != I.meteors.end();) {
-            it->x += it->vx; it->y += it->vy;
+            it->x += it->vx * meteor_speed; it->y += it->vy * meteor_speed;
             it->f1 += it->f2; it->vy += 0.05f;
             it->vx += rand_float(-0.03f, 0.03f);
-            for (int k = 0; k < 2; ++k)
+            for (int k = 0; k < 1; ++k)
                 it->trail.push_back({it->x + rand_float(-2,2), it->y + rand_float(-2,2), rand_float(0.7f,1.0f)});
-            while (it->trail.size() > 30) it->trail.erase(it->trail.begin());
+            while (it->trail.size() > 18) it->trail.erase(it->trail.begin());
             for (auto& t : it->trail) {
                 std::get<2>(t) -= 0.02f;
                 float lf = std::get<2>(t);
@@ -859,25 +914,66 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
                         std::max(1,(int)(it->size*lf*0.5f)),
                         {(Uint8)it->r,(Uint8)(it->g*lf),(Uint8)(it->b*lf),255});
             }
-            draw_filled_circle(r, (int)it->x, (int)it->y, it->i1, {(Uint8)it->r,(Uint8)(it->g*0.7f),0,255});
+            draw_filled_circle(r, (int)it->x, (int)it->y, std::min(it->i1, 12), {(Uint8)it->r,(Uint8)(it->g*0.7f),0,90});
             draw_filled_circle(r, (int)it->x, (int)it->y, (int)it->size - 1, {255,255,200,255});
             draw_filled_circle(r, (int)it->x, (int)it->y, (int)it->size, {(Uint8)it->r,(Uint8)it->g,(Uint8)it->b,255});
-            if (it->y > H + 100 || it->x < -100 || it->x > W + 100) it = I.meteors.erase(it);
-            else ++it;
+            if (it->y > H + 100 || it->x < -100 || it->x > W + 100) { it = I.meteors.erase(it); continue; }
+            if (it->y >= wave_y(it->x)) {
+                float ix = it->x;
+                I.impacts.push_back({ix, 0.0f, 0.6f + BASS});
+                int sparks = 12 + (int)(BASS * 10);
+                for (int k = 0; k < sparks; ++k) {
+                    float ang = -rand_float(0.15f, (float)M_PI - 0.15f);
+                    float spd = rand_float(2.0f, 8.0f) * (1.0f + BASS * 0.8f);
+                    VisualizerP p;
+                    p.x = ix; p.y = wave_y(ix);
+                    p.vx = std::cos(ang) * spd; p.vy = std::sin(ang) * spd;
+                    p.life = 1.0f; p.decay = rand_float(0.015f, 0.04f);
+                    p.size = (float)rand_int(1, 3);
+                    p.r = 255; p.g = rand_int(120, 230); p.b = rand_int(0, 90);
+                    I.explosions.push_back(p);
+                }
+                it = I.meteors.erase(it);
+                continue;
+            }
+            ++it;
         }
-        for (int i = 0; i < W / 10; ++i) {
-            int x = i * 10;
-            int y = H - 20 + (int)(std::sin(I.time*5.0f + i)*5);
-            SDL_Color fc = {(Uint8)rand_int(200,255),(Uint8)rand_int(100,150),0,255};
-            draw_line_c(r, x, y, x+5, y, fc);
+        for (auto it = I.explosions.begin(); it != I.explosions.end();) {
+            it->x += it->vx; it->y += it->vy; it->vy += 0.18f; it->life -= it->decay;
+            if (it->life <= 0) { it = I.explosions.erase(it); continue; }
+            Uint8 a = (Uint8)std::clamp((int)(255 * it->life), 0, 255);
+            draw_line_c(r, (int)it->x, (int)it->y, (int)(it->x - it->vx * 1.5f), (int)(it->y - it->vy * 1.5f),
+                        {(Uint8)it->r, (Uint8)it->g, (Uint8)it->b, a});
+            draw_filled_circle(r, (int)it->x, (int)it->y, (int)it->size, {255, 240, 180, a});
+            ++it;
+        }
+        for (auto& im : I.impacts) im[1] += I.frame_dt;
+        I.impacts.erase(std::remove_if(I.impacts.begin(), I.impacts.end(),
+                        [](const std::array<float,3>& a) { return a[1] > 2.0f; }), I.impacts.end());
+        {
+            // waving orange line with a glow underneath
+            int prev_y = (int)wave_y(0);
+            for (int x = 4; x <= W + 4; x += 4) {
+                int y = (int)wave_y((float)x);
+                for (int g = 1; g <= 5; ++g)
+                    draw_line_c(r, x - 4, prev_y + g * 2, x, y + g * 2, {255, 120, 10, (Uint8)(90 / g)});
+                draw_line_c(r, x - 4, prev_y, x, y, {255, 170, 40, 255});
+                draw_line_c(r, x - 4, prev_y - 1, x, y - 1, {255, 230, 140, 255});
+                draw_line_c(r, x - 4, prev_y + 1, x, y + 1, {255, 120, 10, 255});
+                prev_y = y;
+            }
+            for (auto& im : I.impacts) {
+                Uint8 a = (Uint8)std::clamp((int)(200 * (1.0f - im[1] / 2.0f)), 0, 255);
+                draw_circle_ring(r, (int)im[0], (int)wave_y(im[0]), (int)(im[1] * 70), 2, {255, 180, 60, a});
+            }
         }
     } break;
     case 15: {
-        if (rand_float(0,1) > 0.94f) {
-            SDL_Color c = hsv_to_rgb(rand_float(0,1), 1.0f, 1.0f);
+        if (rand_float(0,1) > 0.94f - BASS * 0.15f - KICK * 0.25f) {
+            SDL_Color c = hsv_to_rgb(std::fmod(I.hue_shift + rand_float(0, 0.5f), 1.0f), 1.0f, 1.0f);
             VisualizerP m;
             m.x = rand_int(0,W); m.y = rand_int(-50,-10);
-            m.vx = rand_float(-3,3); m.vy = rand_float(4,8);
+            m.vx = rand_float(-3,3); m.vy = rand_float(4,8) * (1.0f + BASS * 1.2f);
             m.size = rand_int(4,8);
             m.r = c.r; m.g = c.g; m.b = c.b;
             I.meteors.push_back(m);
@@ -901,14 +997,14 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         }
     } break;
     case 16: {
-        if (rand_float(0,1) > 0.92f) {
+        if (rand_float(0,1) > 0.92f - BASS * 0.2f - KICK * 0.3f) {
             VisualizerP s;
             s.x = rand_int(0,W); s.y = -20;
             s.vx = rand_float(3,7) * (rand_int(0,1) ? -1 : 1);
             s.vy = rand_float(4,9);
             s.life = 1.0f;
             s.r = 255; s.g = rand_int(150,255); s.b = rand_int(50,150);
-            s.size = rand_int(5,10);
+            s.size = rand_int(5,10) * (1.0f + BASS * 0.8f);
             I.shooting_stars.push_back(s);
         }
         auto draw_star = [&](int cx, int cy, int size, SDL_Color col) {
@@ -1192,15 +1288,20 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
     } break;
     case 28: {
         int sx = W/2, sy = H/2;
-        draw_filled_circle(r, sx, sy, 30, {255,255,100,255});
         float t = std::fmod(I.time, 10.0f);
         int px = sx - 120 + (int)(t*24);
-        int py = sy;
-        if (px >= 0 && px <= W) {
-            draw_filled_circle(r, px, py, 12, {5,5,8,255});
-            SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-            draw_filled_circle(r, sx, sy, 15, {0,0,0,100});
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_ADD);
+        for (int i = 0; i < 48; ++i) {
+            float a = i * (float)M_PI * 2.0f / 48 + I.time * 0.1f;
+            float len = 50 + 30 * std::sin(i * 3.1f + I.time * 2.0f) + BASS * 90 + KICK * 40;
+            SDL_Color c = hsv_to_rgb(std::fmod(0.1f + TREB * 0.3f + (i % 3) * 0.02f, 1.0f), 0.6f, 1.0f);
+            draw_line_c(r, sx + (int)(std::cos(a) * 32), sy + (int)(std::sin(a) * 32),
+                           sx + (int)(std::cos(a) * (32 + len)), sy + (int)(std::sin(a) * (32 + len)),
+                           {c.r, c.g, c.b, 140});
         }
+        draw_filled_circle(r, sx, sy, 30, {255,255,140,255});
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        if (px >= 0 && px <= W) draw_filled_circle(r, px, sy, 31, {5,5,8,255});
     } break;
     case 29: {
         if ((int)I.plasma.size() < 80) {
@@ -1293,13 +1394,15 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         }
     } break;
     case 33: {
-        if (rand_float(0,1) > 0.94f) {
+        if (rand_float(0,1) > 0.95f - KICK * 0.4f - BASS * 0.05f) {
             int cx = rand_int(W/4, 3*W/4);
             int cy = rand_int(H/4, 3*H/4);
-            SDL_Color c = hsv_to_rgb(rand_float(0,1), 1.0f, 1.0f);
-            for (int k = 0; k < 44; ++k) {
+            SDL_Color c = hsv_to_rgb(std::fmod(I.hue_shift + rand_float(0, 0.3f), 1.0f), 1.0f, 1.0f);
+            float burst = 1.0f + BASS * 1.4f + KICK * 1.0f;
+            int count = 40 + (int)(BASS * 50 + KICK * 40);
+            for (int k = 0; k < count; ++k) {
                 float a = rand_float(0.0f, 2.0f*(float)M_PI);
-                float spd = rand_float(2.0f, 7.0f);
+                float spd = rand_float(2.0f, 7.0f) * burst;
                 VisualizerP p;
                 p.x = cx; p.y = cy;
                 p.vx = std::cos(a) * spd; p.vy = std::sin(a) * spd;
@@ -1359,46 +1462,34 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         }
     } break;
     case 36: {
-        if ((int)I.plasma.size() < 14) {
-            for (int i = 0; i < 4; ++i) {
-                VisualizerP p;
-                p.x = rand_float(W*0.2f, W*0.8f);
-                p.y = rand_float(H*0.2f, H*0.8f);
-                p.vx = rand_float(-0.4f, 0.4f);
-                p.vy = rand_float(-0.6f, -0.15f);
-                p.size = rand_float(50, 90);
-                p.f1 = rand_float(0, 6.28f);
-                p.f2 = rand_float(0.03f, 0.06f);
-                int hue = rand_int(0, 2);
-                if      (hue == 0) { p.r = 255; p.g = 80;  p.b = 40;  }
-                else if (hue == 1) { p.r = 255; p.g = 160; p.b = 40;  }
-                else               { p.r = 200; p.g = 60;  p.b = 220; }
-                p.life = 1.0f; p.decay = 0.0f;
-                I.plasma.push_back(p);
-            }
-        }
-        for (auto& p : I.plasma) {
-            p.f1 += p.f2;
-            p.x  += p.vx + std::sin(p.f1) * 0.5f;
-            p.y  += p.vy;
-            if (p.y < -p.size) {
-                p.y = H + p.size;
-                p.x = rand_float(W*0.15f, W*0.85f);
-                p.vx = rand_float(-0.4f, 0.4f);
-            }
-            if (p.x < p.size*0.4f)          p.vx = std::abs(p.vx);
-            if (p.x > W - p.size*0.4f)      p.vx = -std::abs(p.vx);
-            if (rand_float(0,1) > 0.99f)    p.vy = rand_float(-0.6f, -0.15f);
+        // rising embers: bass spawns more and lifts them faster, treble shifts hue
+        int spawn = 1 + (int)(BASS * 6) + (int)(KICK * 8);
+        for (int i = 0; i < spawn && (int)I.plasma.size() < 400; ++i) {
+            VisualizerP p;
+            p.x = rand_float(0, (float)W); p.y = (float)H + 5;
+            p.vx = rand_float(-0.6f, 0.6f);
+            p.vy = -rand_float(1.5f, 4.0f);
+            p.size = rand_float(1.5f, 3.5f);
+            p.f1 = rand_float(0, 6.28f);
+            p.life = 1.0f; p.decay = rand_float(0.004f, 0.01f);
+            SDL_Color c = hsv_to_rgb(std::fmod(0.02f + rand_float(0, 0.1f) + TREB * 0.5f, 1.0f), 0.9f, 1.0f);
+            p.r = c.r; p.g = c.g; p.b = c.b;
+            I.plasma.push_back(p);
         }
         SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_ADD);
-        for (auto& p : I.plasma) {
-            for (int k = 0; k < 10; ++k) {
-                float ff = 1.0f - k / 10.0f;
-                int rr = (int)(p.size * ff);
-                Uint8 a = (Uint8)(22 * ff);
-                draw_filled_circle(r, (int)p.x, (int)p.y, rr,
-                                   {(Uint8)p.r, (Uint8)p.g, (Uint8)p.b, a});
-            }
+        for (auto it = I.plasma.begin(); it != I.plasma.end();) {
+            it->f1 += 0.08f;
+            float sp = 1.0f + BASS * 1.5f;
+            it->x += (it->vx + std::sin(it->f1) * 0.8f) * sp;
+            it->y += it->vy * sp;
+            it->life -= it->decay;
+            if (it->life <= 0 || it->y < -10) { it = I.plasma.erase(it); continue; }
+            Uint8 a = (Uint8)(255 * it->life);
+            draw_line_c(r, (int)it->x, (int)it->y, (int)(it->x - it->vx * 3), (int)(it->y - it->vy * 4),
+                        {(Uint8)it->r, (Uint8)it->g, (Uint8)it->b, (Uint8)(a / 2)});
+            draw_fill_rect(r, {(int)it->x, (int)it->y, (int)it->size, (int)it->size},
+                           {(Uint8)it->r, (Uint8)it->g, (Uint8)it->b, a});
+            ++it;
         }
     } break;
     case 37: {
@@ -1480,19 +1571,214 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         }
     } break;
     case 39: {
-        int cx = W/2, baseY = H - 40;
-        std::function<void(int,int,float,float,int)> draw_branch =
-            [&](int x, int y, float len, float angle, int depth) {
-            if (depth <= 0 || len < 4.0f) return;
-            int x2 = x + (int)(std::cos(angle) * len);
-            int y2 = y - (int)(std::sin(angle) * len);
-            Uint8 g = (Uint8)std::clamp(150 + depth * 15, 0, 255);
-            draw_line_c(r, x, y, x2, y2, {100, g, 80, 255});
-            float sway = std::sin(I.time * 1.5f + depth * 0.7f) * 0.12f;
-            draw_branch(x2, y2, len * 0.75f, angle - 0.4f + sway, depth - 1);
-            draw_branch(x2, y2, len * 0.75f, angle + 0.4f + sway, depth - 1);
+        auto hash = [](int i, int k) {
+            float s = std::sin(i * 12.9898f + k * 78.233f) * 43758.5453f;
+            return s - std::floor(s);
         };
-        draw_branch(cx, baseY, 90.0f, -(float)M_PI/2.0f, 7);
+        // rounded earth: a big circle arc whose edge drop scales with the panel
+        const float drop = H * 0.17f;
+        const float Rg = (float)W * W / (8.0f * drop) + drop * 0.5f;
+        auto ground_y = [&](float x) {
+            float dx = x - W * 0.5f;
+            return H * 0.84f + (Rg - std::sqrt(std::max(0.0f, Rg * Rg - dx * dx)));
+        };
+        auto thick = [&](float x1, float y1, float x2, float y2, float w1, float w2, SDL_Color c) {
+            if (w1 < 1.5f && w2 < 1.5f) { draw_line_c(r, (int)x1, (int)y1, (int)x2, (int)y2, c); return; }
+            float dx = x2 - x1, dy = y2 - y1, l = std::sqrt(dx * dx + dy * dy) + 1e-4f;
+            float nx = -dy / l, ny = dx / l;
+            int ax = (int)(x1 + nx * w1 / 2), ay = (int)(y1 + ny * w1 / 2);
+            int bx = (int)(x1 - nx * w1 / 2), by = (int)(y1 - ny * w1 / 2);
+            int cx2 = (int)(x2 + nx * w2 / 2), cy2 = (int)(y2 + ny * w2 / 2);
+            int dx2 = (int)(x2 - nx * w2 / 2), dy2 = (int)(y2 - ny * w2 / 2);
+            draw_triangle(r, ax, ay, bx, by, cx2, cy2, c);
+            draw_triangle(r, bx, by, cx2, cy2, dx2, dy2, c);
+        };
+
+        // sky: dusk gradient, twinkling stars, moon
+        draw_gradient_v(r, {0, 0, W, H}, {6, 8, 26, 255}, {44, 30, 66, 255});
+        for (int i = 0; i < 45; ++i) {
+            float tw = 0.35f + 0.65f * std::abs(std::sin(I.time * (0.8f + hash(i, 3)) + i));
+            Uint8 b = (Uint8)(110 + 145 * tw * (0.6f + TREB * 0.6f));
+            draw_fill_rect(r, {(int)(hash(i, 1) * W), (int)(hash(i, 2) * H * 0.6f), 2, 2}, {b, b, (Uint8)std::min(255, b + 20), 255});
+        }
+        {
+            int mx = (int)(W * 0.9f), my = (int)(H * 0.2f), mr = std::max(6, (int)(H * 0.08f));
+            for (int g = 5; g >= 1; --g)
+                draw_filled_circle(r, mx, my, mr + g * 5, {255, 245, 200, (Uint8)(10 + BASS * 8)});
+            draw_filled_circle(r, mx, my, mr, {250, 244, 210, 255});
+            draw_filled_circle(r, mx - mr / 3, my - mr / 4, mr / 4, {225, 218, 185, 255});
+            draw_filled_circle(r, mx + mr / 3, my + mr / 3, mr / 5, {230, 223, 190, 255});
+        }
+
+        // pine tree (left)
+        {
+            float px = W * 0.20f, pb = ground_y(px) + 2, ph = H * 0.74f;
+            float sway_top = std::sin(I.time * 1.1f + px) * (1.5f + MID * 3.0f);
+            thick(px, pb, px + sway_top, pb - ph, H * 0.04f, 2.0f, {78, 52, 36, 255});
+            const int tiers = 17;
+            for (int j = 0; j < tiers; ++j) {
+                float t = j / (float)(tiers - 1);
+                float ty = pb - ph * (0.10f + 0.88f * t);
+                float bl = ph * 0.30f * (1.0f - t * 0.92f) + 3.0f;
+                float cxp = px + std::sin(I.time * 1.1f + t * 2.0f + px) * (1.5f + MID * 3.0f) * t;
+                SDL_Color dk = {(Uint8)(14 + 12 * t), (Uint8)(58 + 26 * t), (Uint8)(40 + 18 * t), 255};
+                draw_triangle(r, (int)cxp, (int)(ty - ph * 0.10f), (int)(cxp - bl), (int)(ty + ph * 0.05f),
+                              (int)(cxp + bl), (int)(ty + ph * 0.05f), dk);
+                for (int side = -1; side <= 1; side += 2) {
+                    int N = std::max(2, (int)(bl / 4));
+                    float pxp = cxp, pyp = ty;
+                    for (int k = 1; k <= N; ++k) {
+                        float u = k * 4.0f;
+                        float nx = cxp + side * u;
+                        float ny = ty + 0.12f * u + 0.5f * (u * u) / (bl * 1.7f);
+                        SDL_Color hc = {(Uint8)(30 + 40 * t + ((k & 1) ? 14 : 0)), (Uint8)(105 + 50 * t), (Uint8)(66 + 26 * t), 255};
+                        draw_line_c(r, (int)pxp, (int)pyp, (int)nx, (int)ny, hc);
+                        draw_line_c(r, (int)nx, (int)ny, (int)(nx + side * 2), (int)(ny + 5), {hc.r, (Uint8)(hc.g - 20), hc.b, 255});
+                        draw_line_c(r, (int)nx, (int)ny, (int)(nx - side * 2), (int)(ny + 4), {hc.r, (Uint8)(hc.g - 30), hc.b, 255});
+                        pxp = nx; pyp = ny;
+                    }
+                    if ((j + (side > 0 ? 1 : 0)) % 4 == 1) {
+                        draw_filled_circle(r, (int)pxp, (int)pyp + 3, 2, {120, 78, 44, 255});
+                        draw_filled_circle(r, (int)pxp, (int)pyp + 5, 2, {95, 60, 34, 255});
+                    }
+                }
+            }
+            float sa = 0.6f + 0.4f * std::sin(I.time * 3.0f) + TREB;
+            int sx = (int)(px + sway_top), sy = (int)(pb - ph - 3);
+            draw_filled_circle(r, sx, sy, 3, {255, 225, 120, 255});
+            draw_filled_circle(r, sx, sy, 7, {255, 220, 100, (Uint8)std::clamp((int)(50 * sa), 0, 255)});
+        }
+
+        // classic tree (kept)
+        {
+            float tx = W * 0.46f, tb = ground_y(tx) + 2;
+            float trunk = H * 0.20f * (1.0f + BASS * 0.35f);
+            std::function<void(int,int,float,float,int)> draw_branch =
+                [&](int x, int y, float len, float angle, int depth) {
+                if (depth <= 0 || len < 3.0f) return;
+                int x2 = x + (int)(std::cos(angle) * len);
+                int y2 = y - (int)(std::sin(angle) * len);
+                SDL_Color c = depth <= 3 ? hsv_to_rgb(std::fmod(0.30f + I.hue_shift * 0.5f + depth * 0.05f, 1.0f), 0.7f, 1.0f)
+                                         : SDL_Color{150, 110, 80, 255};
+                draw_line_c(r, x, y, x2, y2, c);
+                draw_line_c(r, x + 1, y, x2 + 1, y2, c);
+                float sway = std::sin(I.time * 1.5f + depth * 0.7f) * (0.08f + MID * 0.15f);
+                float spread = 0.40f + TREB * 0.15f;
+                draw_branch(x2, y2, len * 0.74f, angle - spread + sway, depth - 1);
+                draw_branch(x2, y2, len * 0.74f, angle + spread + sway, depth - 1);
+            };
+            draw_branch((int)tx, (int)tb, trunk, (float)M_PI / 2.0f, 9);
+        }
+
+        // detailed blossom/fruit tree (right)
+        {
+            float tx = W * 0.74f, tb = ground_y(tx) + 2;
+            float trunk = H * 0.19f * (1.0f + BASS * 0.25f);
+            std::function<void(float,float,float,float,int,int)> branch =
+                [&](float x, float y, float len, float ang, int d, int id) {
+                if (d <= 0 || len < 2.5f) return;
+                float sway = std::sin(I.time * 1.3f + d * 0.6f + id * 0.01f) * (0.04f + MID * 0.09f) * (11 - d) * 0.25f;
+                float a = ang + sway;
+                float x2 = x + std::cos(a) * len, y2 = y - std::sin(a) * len;
+                float w1 = std::max(1.0f, d * 1.25f), w2 = std::max(1.0f, (d - 1) * 1.25f);
+                float bt = d / 10.0f;
+                SDL_Color bark = {(Uint8)(70 + 70 * (1 - bt)), (Uint8)(48 + 55 * (1 - bt)), (Uint8)(34 + 40 * (1 - bt)), 255};
+                thick(x, y, x2, y2, w1, w2, bark);
+                if (d <= 3) {
+                    for (int k = 0; k < 3; ++k) {
+                        float ox = (hash(id, k + 5) - 0.5f) * 9.0f, oy = (hash(id, k + 9) - 0.5f) * 9.0f;
+                        SDL_Color lc = hsv_to_rgb(0.27f + hash(id, k) * 0.08f, 0.65f, 0.55f + 0.35f * hash(id, k + 2));
+                        draw_filled_circle(r, (int)(x2 + ox), (int)(y2 + oy), 3 + (d == 1 ? 1 : 0), {lc.r, lc.g, lc.b, 215});
+                    }
+                }
+                if (d == 1) {
+                    float h = hash(id, 11);
+                    int fx = (int)x2, fy = (int)y2;
+                    if (h < 0.28f) {
+                        draw_filled_circle(r, fx, fy + 3, 3, {215, 38, 44, 255});
+                        draw_filled_circle(r, fx - 1, fy + 2, 1, {255, 150, 150, 255});
+                        draw_line_c(r, fx, fy, fx, fy + 1, {70, 110, 40, 255});
+                    } else if (h < 0.62f) {
+                        for (int p = 0; p < 5; ++p) {
+                            float pa = p * 1.2566f + I.time * 0.3f;
+                            draw_filled_circle(r, fx + (int)(std::cos(pa) * 3), fy + (int)(std::sin(pa) * 3), 2, {255, 192, 214, 255});
+                        }
+                        draw_filled_circle(r, fx, fy, 1, {255, 225, 110, 255});
+                    }
+                }
+                float spread = 0.42f + TREB * 0.10f;
+                branch(x2, y2, len * 0.75f, a - spread, d - 1, id * 2);
+                branch(x2, y2, len * 0.75f, a + spread * 0.9f, d - 1, id * 2 + 1);
+                if (d >= 5 && d % 2 == 1) branch(x2, y2, len * 0.55f, a + 0.05f, d - 3, id * 2 + 7777);
+            };
+            branch(tx, tb, trunk, (float)M_PI / 2.0f, 10, 1);
+            // drifting petals
+            for (int i = 0; i < 14; ++i) {
+                float ph = std::fmod(I.time * (0.05f + hash(i, 4) * 0.05f) + hash(i, 5), 1.0f);
+                float px = tx + (hash(i, 6) - 0.5f) * W * 0.22f + std::sin(I.time + i) * 12.0f + ph * 40.0f;
+                float py = tb - H * 0.70f + ph * H * 0.68f;
+                draw_filled_circle(r, (int)px, (int)py, 2, {255, 200, 220, (Uint8)(210 * (1.0f - ph))});
+            }
+        }
+
+        // earth
+        for (int x = 0; x < W; x += 2) {
+            int gy = (int)ground_y((float)x);
+            if (gy >= H) continue;
+            draw_fill_rect(r, {x, gy + 5, 2, H - gy - 4}, {84, 58, 40, 255});
+            draw_fill_rect(r, {x, gy + 5 + (H - gy) / 2, 2, H}, {58, 40, 30, 255});
+            draw_fill_rect(r, {x, gy, 2, 5}, {56, 138, 58, 255});
+            draw_fill_rect(r, {x, gy, 2, 1}, {120, 205, 95, 255});
+        }
+        for (int i = 0; i < 40; ++i) {
+            float x = hash(i, 21) * W;
+            int gy = (int)ground_y(x);
+            draw_fill_rect(r, {(int)x, gy + 8 + (int)(hash(i, 22) * std::max(1, H - gy - 10)), 3, 2}, {118, 86, 62, 255});
+        }
+
+        // bushes
+        for (int b = 0; b < 9; ++b) {
+            float x = W * (0.04f + b * 0.115f + hash(b, 31) * 0.04f);
+            float s = H * (0.045f + 0.03f * hash(b, 32));
+            int by = (int)ground_y(x) + 2;
+            float sw = std::sin(I.time * 1.4f + b) * (0.6f + MID * 1.5f);
+            const float offs[5][3] = {{-0.9f, 0.1f, 0.6f}, {-0.35f, -0.35f, 0.85f}, {0.4f, -0.25f, 0.8f}, {0.95f, 0.15f, 0.55f}, {0.0f, 0.15f, 0.75f}};
+            for (auto& o : offs)
+                draw_filled_circle(r, (int)(x + o[0] * s + sw * (-o[1])), (int)(by + o[1] * s), (int)(o[2] * s), {26, 92, 48, 255});
+            for (auto& o : offs)
+                draw_filled_circle(r, (int)(x + o[0] * s - s * 0.15f + sw * (-o[1])), (int)(by + o[1] * s - s * 0.2f), (int)(o[2] * s * 0.55f), {52, 142, 70, 255});
+            for (int k = 0; k < 4; ++k) {
+                SDL_Color bc = (b + k) % 2 ? SDL_Color{230, 60, 90, 255} : SDL_Color{250, 190, 60, 255};
+                draw_filled_circle(r, (int)(x + (hash(b, 40 + k) - 0.5f) * s * 1.8f), (int)(by - hash(b, 50 + k) * s * 0.9f), 1, bc);
+            }
+        }
+
+        // small flowers
+        for (int i = 0; i < 34; ++i) {
+            float x = hash(i, 61) * W;
+            int gy = (int)ground_y(x) + 3;
+            float h = H * (0.03f + 0.035f * hash(i, 62));
+            float sw = std::sin(I.time * 2.0f + i) * (1.5f + MID * 3.0f);
+            int hx = (int)(x + sw), hy = (int)(gy - h);
+            draw_line_c(r, (int)x, gy, hx, hy, {70, 150, 70, 255});
+            SDL_Color pc = hsv_to_rgb(std::fmod(hash(i, 63) + I.hue_shift * 0.3f, 1.0f), 0.55f, 1.0f);
+            for (int p = 0; p < 5; ++p) {
+                float pa = p * 1.2566f;
+                draw_filled_circle(r, hx + (int)(std::cos(pa) * 2.5f), hy + (int)(std::sin(pa) * 2.5f), 2, pc);
+            }
+            draw_filled_circle(r, hx, hy, 1, {255, 235, 120, 255});
+        }
+
+        // fireflies
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_ADD);
+        for (int i = 0; i < 14; ++i) {
+            float fx = hash(i, 71) * W + std::sin(I.time * 0.7f + i * 2.0f) * 25.0f;
+            float fy = H * (0.35f + 0.4f * hash(i, 72)) + std::cos(I.time * 0.9f + i) * 10.0f;
+            float br = std::clamp(0.35f + 0.5f * std::sin(I.time * 2.0f + i * 1.7f) + TREB * 0.5f, 0.0f, 1.0f);
+            draw_filled_circle(r, (int)fx, (int)fy, 6, {200, 255, 120, (Uint8)(25 * br)});
+            draw_filled_circle(r, (int)fx, (int)fy, 2, {230, 255, 170, (Uint8)(255 * br)});
+        }
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     } break;
     case 40: {
         int cx = W/2, cy = H/2;
@@ -1636,7 +1922,7 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
             p.vy = rand_float(0.8f, 2.0f);
             p.angle = rand_float(0, 6.28f);
             p.speed = rand_float(-0.05f, 0.05f);
-            p.size = rand_float(6, 12);
+            p.size = rand_float(9, 16);
             p.f1 = rand_float(0, 6.28f);
             p.f2 = rand_float(0.02f, 0.05f);
             p.life = 1.0f; p.decay = 0.0f;
@@ -1645,28 +1931,31 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         for (auto it = I.meteors.begin(); it != I.meteors.end();) {
             it->f1 += it->f2;
             it->x  += it->vx + std::sin(it->f1) * 0.8f;
-            it->y  += it->vy;
+            it->y  += it->vy * (1.0f + BASS * 0.8f);
             it->angle += it->speed;
             if (it->x < -20)      it->x = W + 20;
             if (it->x > W + 20)   it->x = -20;
             if (it->y > H + 20) { it = I.meteors.erase(it); continue; }
             int sz = (int)it->size;
-            std::vector<SDL_Point> pts;
-            for (int k = 0; k < 4; ++k) {
-                float a = it->angle + k * (float)M_PI / 2.0f;
-                pts.push_back({ (int)(it->x + std::cos(a) * sz),
-                                (int)(it->y + std::sin(a) * sz) });
+            float flutter = 0.25f + 0.75f * std::abs(std::cos(it->f1 * 2.0f));
+            SDL_Color c1 = hsv_to_rgb(std::fmod(0.94f + TREB * 0.08f + (it->size - 6) * 0.004f, 1.0f), 0.35f + 0.25f * flutter, 1.0f);
+            const int NP = 10;
+            int px[NP], py[NP];
+            float ca = std::cos(it->angle), sa = std::sin(it->angle);
+            for (int k = 0; k < NP; ++k) {
+                float t = k * 2.0f * (float)M_PI / NP;
+                float lx = 0.55f * sz * std::sin(t) * (1.0f + 0.35f * std::cos(t)) * flutter;
+                float ly = -sz * std::cos(t);
+                px[k] = (int)(it->x + lx * ca - ly * sa);
+                py[k] = (int)(it->y + lx * sa + ly * ca);
             }
-            SDL_Color c = {255, 160, 200, 220};
-            for (int k = 0; k < 4; ++k) {
-                draw_line_c(r, pts[k].x, pts[k].y,
-                               pts[(k+1)%4].x, pts[(k+1)%4].y, c);
-                draw_line_c(r, (int)it->x, (int)it->y,
-                               pts[k].x, pts[k].y, {255,200,220,180});
-            }
-            draw_filled_circle(r, (int)it->x, (int)it->y, 2, {255,100,140,255});
+            for (int k = 0; k < NP; ++k)
+                draw_triangle(r, (int)it->x, (int)it->y, px[k], py[k], px[(k+1)%NP], py[(k+1)%NP], {c1.r, c1.g, c1.b, 215});
+            draw_line_c(r, px[0], py[0], px[NP/2], py[NP/2], {255, 130, 170, 160});
             ++it;
         }
+        // wind gusts on bass
+        for (auto& m : I.meteors) m.x += (BASS + KICK) * 1.2f;
     } break;
     case 49: {
         int cx = W/2, cy = H/2;
@@ -1876,9 +2165,11 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
     case 60: {
         int cx = W/2, cy = H/2;
         float scale = 2.0f * (float)M_PI / std::min(W,H);
-        int m = 3 + (int)(2.0f + 2.0f * std::sin(I.time * 0.4f));
-        int n = 5 + (int)(2.0f + 2.0f * std::cos(I.time * 0.3f));
-        int step = 4;
+        float m = 3.0f + 2.0f + 2.0f * std::sin(I.time * 0.4f) + BASS * 1.5f;
+        float n = 5.0f + 2.0f + 2.0f * std::cos(I.time * 0.3f) + MID * 1.5f;
+        int step = 6;
+        float thr = 0.12f + 0.08f * BASS;
+        SDL_Color base = hsv_to_rgb(std::fmod(0.78f + I.hue_shift * 0.3f, 1.0f), 0.6f, 1.0f);
         for (int py = 0; py < H; py += step) {
             for (int px = 0; px < W; px += step) {
                 float x = (px - cx) * scale;
@@ -1886,34 +2177,34 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
                 float v = std::cos(n * x) * std::cos(m * y)
                         - std::cos(m * x) * std::cos(n * y);
                 float ab = std::abs(v);
-                if (ab < 0.15f) {
-                    Uint8 a = (Uint8)(255 * (1.0f - ab / 0.15f));
-                    draw_filled_circle(r, px, py, 2, {220, 100, 255, a});
+                if (ab < thr) {
+                    Uint8 a = (Uint8)(230 * (1.0f - ab / thr));
+                    draw_fill_rect(r, {px, py, step - 1, step - 1}, {base.r, base.g, base.b, a});
                 }
             }
         }
-        draw_circle_ring(r, cx, cy, std::min(W,H)/2 - 8, 1, {180, 80, 220, 200});
     } break;
     case 61: {
-        int step = 6;
-        float zoom = 1.5f + std::sin(I.time * 0.15f) * 1.2f;
-        float offx = -0.5f + std::sin(I.time * 0.1f) * 0.3f;
-        for (int py = 0; py < H; py += step)
-            for (int px = 0; px < W; px += step) {
-                float x0 = (px - W/2.0f) / (W/4.0f) / zoom + offx;
-                float y0 = (py - H/2.0f) / (H/4.0f) / zoom;
-                float x = 0, y = 0;
-                int it = 0;
-                while (x*x + y*y < 4.0f && it < 30) {
-                    float xt = x*x - y*y + x0;
-                    y = 2*x*y + y0;
-                    x = xt;
-                    it++;
-                }
-                Uint8 b = (Uint8)((it == 30) ? 0 : (it * 8));
-                SDL_Color c = {(Uint8)(b), (Uint8)(b/2), (Uint8)(b*1.3f), 255};
-                draw_filled_circle(r, px + step/2, py + step/2, step/2, c);
+        float cx = W/2.0f + std::sin(I.time * 0.4f) * W * 0.05f;
+        float cy = H/2.0f + std::cos(I.time * 0.33f) * H * 0.05f;
+        float maxr = std::sqrt((float)W*W + (float)H*H) * 0.6f;
+        int sides = 6;
+        for (int i = 0; i < 14; ++i) {
+            float t = std::fmod(i / 14.0f + I.time * (0.12f + BASS * 0.25f), 1.0f);
+            float rad = maxr * t * t;
+            float rot = I.spin * 0.5f + t * 1.2f;
+            SDL_Color c = hsv_to_rgb(std::fmod(I.hue_shift + t * 0.4f, 1.0f), 0.8f, 1.0f);
+            c.a = (Uint8)(255 * std::min(1.0f, t * 3.0f) * (1.0f - t * 0.4f));
+            for (int s = 0; s < sides; ++s) {
+                float a1 = rot + s * 2.0f * (float)M_PI / sides;
+                float a2 = rot + (s + 1) * 2.0f * (float)M_PI / sides;
+                draw_line_c(r, (int)(cx + std::cos(a1) * rad), (int)(cy + std::sin(a1) * rad),
+                               (int)(cx + std::cos(a2) * rad), (int)(cy + std::sin(a2) * rad), c);
+                if (i % 3 == 0)
+                    draw_line_c(r, (int)cx, (int)cy, (int)(cx + std::cos(a1) * rad), (int)(cy + std::sin(a1) * rad),
+                                {c.r, c.g, c.b, (Uint8)(c.a / 3)});
             }
+        }
     } break;
     case 62: {
         float dt = 0.005f;
@@ -2010,89 +2301,229 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         }
     } break;
     case 66: {
-        int depth = 3 + (int)(std::abs(std::sin(I.time * 0.4f)) * 4.0f);
-        std::function<void(float,float,float,float,float,float,int)> tri =
-            [&](float x1, float y1, float x2, float y2, float x3, float y3, int d) {
-            if (d == 0) {
-                draw_line_c(r, (int)x1, (int)y1, (int)x2, (int)y2, {100, 200, 255, 255});
-                draw_line_c(r, (int)x2, (int)y2, (int)x3, (int)y3, {100, 200, 255, 255});
-                draw_line_c(r, (int)x3, (int)y3, (int)x1, (int)y1, {100, 200, 255, 255});
-                return;
-            }
-            float mx12 = (x1+x2)/2, my12 = (y1+y2)/2;
-            float mx23 = (x2+x3)/2, my23 = (y2+y3)/2;
-            float mx31 = (x3+x1)/2, my31 = (y3+y1)/2;
-            tri(x1,y1, mx12,my12, mx31,my31, d-1);
-            tri(mx12,my12, x2,y2, mx23,my23, d-1);
-            tri(mx31,my31, mx23,my23, x3,y3, d-1);
+        // golden triforce with shimmer and rising sparkles
+        float S = std::min(W * 0.55f, H * 1.15f) * (0.92f + 0.08f * BASS + 0.05f * KICK);
+        float hgt = S * 0.866f;
+        float cx = W * 0.5f, cy = H * 0.52f + std::sin(I.time * 1.2f) * H * 0.015f;
+        float tx = cx, ty = cy - hgt / 2;
+        float lx = cx - S / 2, ly = cy + hgt / 2;
+        float rx = cx + S / 2, ry = ly;
+        float mlx = (tx + lx) / 2, mly = (ty + ly) / 2;
+        float mrx = (tx + rx) / 2, mry = (ty + ry) / 2;
+        float mbx = (lx + rx) / 2, mby = ly;
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_ADD);
+        for (int g = 6; g >= 1; --g) {
+            float k = 1.0f + g * 0.045f * (1.0f + BASS);
+            float gx1 = cx + (tx - cx) * k, gy1 = cy + (ty - cy) * k;
+            float gx2 = cx + (lx - cx) * k, gy2 = cy + (ly - cy) * k;
+            float gx3 = cx + (rx - cx) * k, gy3 = cy + (ry - cy) * k;
+            SDL_Color gc = {255, 200, 60, (Uint8)(14 + 4 * (7 - g))};
+            draw_line_c(r, (int)gx1, (int)gy1, (int)gx2, (int)gy2, gc);
+            draw_line_c(r, (int)gx2, (int)gy2, (int)gx3, (int)gy3, gc);
+            draw_line_c(r, (int)gx3, (int)gy3, (int)gx1, (int)gy1, gc);
+        }
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        float sh = 0.5f + 0.5f * std::sin(I.time * 2.0f);
+        auto gold = [&](float k) {
+            return SDL_Color{(Uint8)std::min(255.0f, 215 + 40 * k), (Uint8)std::min(255.0f, 160 + 70 * k + TREB * 30), (Uint8)(30 + 60 * k), 255};
         };
-        float cx = W/2, cy = H/2;
-        float R = std::min(W,H) * 0.4f;
-        tri(cx, cy - R, cx - R*0.866f, cy + R*0.5f, cx + R*0.866f, cy + R*0.5f, depth);
+        struct T3 { float x1, y1, x2, y2, x3, y3; };
+        T3 tris[3] = {{tx, ty, mlx, mly, mrx, mry}, {lx, ly, mbx, mby, mlx, mly}, {mbx, mby, rx, ry, mrx, mry}};
+        for (int i = 0; i < 3; ++i) {
+            auto& t = tris[i];
+            float k = 0.5f + 0.5f * std::sin(I.time * 1.5f + i * 2.1f) + sh * 0.2f;
+            draw_triangle(r, (int)t.x1, (int)t.y1, (int)t.x2, (int)t.y2, (int)t.x3, (int)t.y3, gold(k * 0.6f));
+            // inner inverted triangle for bevel
+            float a1x = (t.x1 + t.x2) / 2, a1y = (t.y1 + t.y2) / 2;
+            float a2x = (t.x2 + t.x3) / 2, a2y = (t.y2 + t.y3) / 2;
+            float a3x = (t.x3 + t.x1) / 2, a3y = (t.y3 + t.y1) / 2;
+            draw_triangle(r, (int)a1x, (int)a1y, (int)a2x, (int)a2y, (int)a3x, (int)a3y, gold(k));
+            SDL_Color edge = {255, 245, 190, 255};
+            draw_line_c(r, (int)t.x1, (int)t.y1, (int)t.x2, (int)t.y2, edge);
+            draw_line_c(r, (int)t.x2, (int)t.y2, (int)t.x3, (int)t.y3, edge);
+            draw_line_c(r, (int)t.x3, (int)t.y3, (int)t.x1, (int)t.y1, edge);
+        }
+        // sweeping shine
+        float sweep = std::fmod(I.time * 0.35f, 1.6f) - 0.3f;
+        int sx = (int)(lx + sweep * S);
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_ADD);
+        for (int k = -6; k <= 6; k += 2)
+            draw_line_c(r, sx + k, (int)ty, sx + k - (int)(hgt * 0.25f), (int)ly, {255, 255, 220, (Uint8)(22 - std::abs(k))});
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        // sparkles
+        int spawn = 1 + (int)(BASS * 3 + KICK * 4);
+        for (int i = 0; i < spawn && (int)I.plasma.size() < 90; ++i) {
+            VisualizerP p;
+            float u = rand_float(0, 1), v = rand_float(0, 1);
+            if (u + v > 1) { u = 1 - u; v = 1 - v; }
+            p.x = tx + (lx - tx) * u + (rx - tx) * v;
+            p.y = ty + (ly - ty) * u + (ry - ty) * v;
+            p.vx = rand_float(-0.3f, 0.3f); p.vy = -rand_float(0.4f, 1.6f);
+            p.life = 1.0f; p.decay = rand_float(0.01f, 0.025f);
+            p.size = rand_float(2, 4);
+            I.plasma.push_back(p);
+        }
+        for (auto it = I.plasma.begin(); it != I.plasma.end();) {
+            it->x += it->vx; it->y += it->vy; it->life -= it->decay;
+            if (it->life <= 0) { it = I.plasma.erase(it); continue; }
+            Uint8 a = (Uint8)(255 * it->life);
+            int s = (int)it->size;
+            draw_line_c(r, (int)it->x - s, (int)it->y, (int)it->x + s, (int)it->y, {255, 240, 160, a});
+            draw_line_c(r, (int)it->x, (int)it->y - s, (int)it->x, (int)it->y + s, {255, 240, 160, a});
+            ++it;
+        }
     } break;
     case 67: {
-        auto& cars = I.traffic_cars;
-        int lanes = 4;
-        float margin = H * 0.12f;
-        float lane_step = lanes > 1 ? (H - 2.0f * margin) / (lanes - 1) : 0.0f;
-        if (cars.empty()) {
-            for (int l = 0; l < lanes; ++l) {
-                for (int i = 0; i < 4; ++i) {
-                    VisualizerP c;
-                    c.x = (float)rand_int(0, W);
-                    c.y = margin + l * lane_step;
-                    c.vx = (l % 2 == 0) ? rand_float(1.5f, 3.5f) : -rand_float(1.5f, 3.5f);
-                    c.size = 8;
-                    c.r = (float)rand_int(100,255); c.g = (float)rand_int(100,255); c.b = (float)rand_int(100,255);
-                    c.i1 = l;
-                    cars.push_back(c);
+        // frogger-style highway: every lane has a fixed speed and even spacing so cars never overlap
+        const int lanes = 4;
+        float top_y = H * 0.14f, bot_y = H * 0.86f;
+        float lane_h = (bot_y - top_y) / lanes;
+        I.road_dist += I.frame_dt * 60.0f * (1.0f + BASS * 1.3f);
+        draw_fill_rect(r, {0, 0, W, (int)top_y}, {22, 64, 34, 255});
+        draw_fill_rect(r, {0, (int)bot_y, W, H - (int)bot_y}, {22, 64, 34, 255});
+        draw_fill_rect(r, {0, (int)top_y, W, (int)(bot_y - top_y)}, {32, 34, 42, 255});
+        draw_fill_rect(r, {0, (int)top_y - 2, W, 2}, {200, 200, 210, 255});
+        draw_fill_rect(r, {0, (int)bot_y, W, 2}, {200, 200, 210, 255});
+        for (int l = 1; l < lanes; ++l) {
+            int y = (int)(top_y + l * lane_h);
+            for (int x = -((int)I.road_dist % 40); x < W; x += 40)
+                draw_fill_rect(r, {x, y - 1, 20, 2}, {210, 190, 80, 200});
+        }
+        auto lane_dir = [](int l) { return (l % 2 == 0) ? 1.0f : -1.0f; };
+        auto lane_speed = [](int l) { return 0.9f + 0.45f * l; };
+        auto lane_w = [](int l) { return 30.0f + (float)((l * 13) % 22); };
+        const int N = 3;
+        const float L = W + 160.0f;
+        auto car_x = [&](int l, int i) {
+            float p = std::fmod(l * 37.0f + i * L / N + lane_dir(l) * lane_speed(l) * I.road_dist, L);
+            if (p < 0) p += L;
+            return p - 80.0f;
+        };
+        auto lane_y = [&](int l) { return top_y + (l + 0.5f) * lane_h; };
+        auto row_y = [&](int row) {
+            if (row <= 0) return bot_y + (H - bot_y) * 0.5f;
+            if (row > lanes) return top_y * 0.5f;
+            return lane_y(lanes - row);
+        };
+        // frog logic
+        if (I.frog_lane < 0) { I.frog_lane = 0; I.frog_x = rand_float(W * 0.2f, W * 0.8f); I.frog_y = row_y(0); I.frog_t = 0; I.frog_splat = 0; }
+        I.frog_t += I.frame_dt;
+        I.frog_y += (row_y(I.frog_lane) - I.frog_y) * std::min(1.0f, I.frame_dt * 14.0f);
+        if (I.frog_splat > 0) {
+            I.frog_splat -= I.frame_dt * 1.2f;
+            if (I.frog_splat <= 0) { I.frog_lane = 0; I.frog_x = rand_float(W * 0.15f, W * 0.85f); I.frog_y = row_y(0); I.frog_t = 0; }
+        } else {
+            if (I.frog_lane >= 1 && I.frog_lane <= lanes) {
+                int l = lanes - I.frog_lane;
+                if (std::abs(I.frog_y - lane_y(l)) < lane_h * 0.4f)
+                    for (int i = 0; i < N; ++i)
+                        if (std::abs(car_x(l, i) - I.frog_x) < lane_w(l) / 2 + 6) {
+                            I.frog_splat = 1.0f;
+                            for (int k = 0; k < 14; ++k) {
+                                VisualizerP p; p.x = I.frog_x; p.y = I.frog_y;
+                                float a = rand_float(0, 6.28f), s = rand_float(1, 4);
+                                p.vx = std::cos(a) * s; p.vy = std::sin(a) * s - 1.5f;
+                                p.life = 1.0f; p.decay = 0.03f; p.size = 2;
+                                p.r = 80; p.g = 220; p.b = 90;
+                                I.explosions.push_back(p);
+                            }
+                        }
+            }
+            if (I.frog_splat <= 0 && I.frog_t > 0.5f) {
+                if (I.frog_lane == lanes + 1) {
+                    if (I.frog_t > 1.0f) { I.frog_lane = 0; I.frog_x = rand_float(W * 0.15f, W * 0.85f); I.frog_y = row_y(0); I.frog_t = 0; }
+                } else {
+                    int next = I.frog_lane + 1;
+                    bool clear = true;
+                    if (next <= lanes) {
+                        int l = lanes - next;
+                        float dc = lane_dir(l), hw = lane_w(l) / 2;
+                        for (int i = 0; i < N; ++i) {
+                            float d = (I.frog_x - car_x(l, i)) * dc;
+                            if (d > -(hw + 16) && d < hw + 16 + 90) clear = false;
+                        }
+                    }
+                    if (clear) { I.frog_lane = next; I.frog_t = 0; }
                 }
             }
         }
+        // cars
         for (int l = 0; l < lanes; ++l) {
-            int y = (int)(margin + l * lane_step);
-            for (int x = 0; x < W; x += 20)
-                draw_line_c(r, x, y, x+10, y, {60, 60, 70, 255});
+            float y = lane_y(l), dc = lane_dir(l), w = lane_w(l), h = std::min(lane_h * 0.62f, 26.0f);
+            for (int i = 0; i < N; ++i) {
+                float x = car_x(l, i);
+                SDL_Color body = hsv_to_rgb(std::fmod(hash_f(l * 7 + i) + I.hue_shift * 0.2f, 1.0f), 0.75f, 0.95f);
+                SDL_Rect bd = {(int)(x - w / 2), (int)(y - h / 2), (int)w, (int)h};
+                draw_panel(r, bd, 4, body, {20, 20, 28, 255}, false);
+                SDL_Rect cab = {(int)(x - w * 0.2f + dc * w * 0.05f), (int)(y - h * 0.32f), (int)(w * 0.4f), (int)(h * 0.64f)};
+                draw_fill_rect(r, cab, {170, 215, 245, 255});
+                draw_fill_rect(r, {(int)(x - w * 0.5f + 3), (int)(y + h / 2 - 2), 5, 4}, {10, 10, 12, 255});
+                draw_fill_rect(r, {(int)(x + w * 0.5f - 8), (int)(y + h / 2 - 2), 5, 4}, {10, 10, 12, 255});
+                int hx = (int)(x + dc * w / 2);
+                draw_fill_rect(r, {hx - (dc > 0 ? 3 : 0), (int)(y - h * 0.35f), 3, 3}, {255, 245, 190, 255});
+                draw_fill_rect(r, {hx - (dc > 0 ? 3 : 0), (int)(y + h * 0.2f), 3, 3}, {255, 245, 190, 255});
+                int tx2 = (int)(x - dc * w / 2);
+                draw_fill_rect(r, {tx2 - (dc > 0 ? 0 : 2), (int)(y - h * 0.3f), 2, 4}, {230, 40, 40, 255});
+            }
         }
-        for (auto& c : cars) {
-            c.x += c.vx;
-            if (c.x > W + 20) c.x = -20;
-            if (c.x < -20) c.x = W + 20;
-            SDL_Color col = {(Uint8)c.r, (Uint8)c.g, (Uint8)c.b, 255};
-            for (int dx = -12; dx <= 12; ++dx)
-                draw_line_c(r, (int)c.x + dx, (int)c.y - 4, (int)c.x + dx, (int)c.y + 4, col);
-            SDL_Color light = (c.vx > 0) ? SDL_Color{255,255,200,255} : SDL_Color{255,100,100,255};
-            int lx = (c.vx > 0) ? (int)c.x + 12 : (int)c.x - 12;
-            draw_filled_circle(r, lx, (int)c.y - 3, 2, light);
-            draw_filled_circle(r, lx, (int)c.y + 3, 2, light);
+        // frog
+        if (I.frog_splat <= 0) {
+            int fx = (int)I.frog_x, fy = (int)I.frog_y;
+            draw_filled_circle(r, fx, fy, 7, {70, 200, 80, 255});
+            draw_filled_circle(r, fx - 4, fy - 6, 3, {110, 235, 120, 255});
+            draw_filled_circle(r, fx + 4, fy - 6, 3, {110, 235, 120, 255});
+            draw_filled_circle(r, fx - 4, fy - 6, 1, {10, 20, 10, 255});
+            draw_filled_circle(r, fx + 4, fy - 6, 1, {10, 20, 10, 255});
+        }
+        for (auto it = I.explosions.begin(); it != I.explosions.end();) {
+            it->x += it->vx; it->y += it->vy; it->vy += 0.15f; it->life -= it->decay;
+            if (it->life <= 0) { it = I.explosions.erase(it); continue; }
+            draw_filled_circle(r, (int)it->x, (int)it->y, (int)it->size, {(Uint8)it->r, (Uint8)it->g, (Uint8)it->b, (Uint8)(255 * it->life)});
+            ++it;
         }
     } break;
     case 68: {
-        int counter = (int)(I.time * 4.0f) & 0xFF;
-        int margin = std::min(40, W / 16);
-        int span = std::max(0, W - 2 * margin);
-        int radius = std::max(3, std::min(30, span / 18));
-        for (int bit = 0; bit < 8; ++bit) {
-            bool on = (counter >> bit) & 1;
-            int cx = margin + bit * span / 7;
-            int cy = (int)(H * 0.58f);
-            SDL_Color c = on ? SDL_Color{100, 255, 100, 255} : SDL_Color{30, 60, 30, 255};
-            draw_filled_circle(r, cx, cy, radius, c);
-            if (on) {
-                draw_circle_ring(r, cx, cy, radius + 8, 2, {100, 255, 100, 255});
-                draw_circle_ring(r, cx, cy, radius + 16, 1, {100, 255, 100, 100});
+        // synthwave: striped sun, mountains, scrolling neon grid
+        int hz = (int)(H * 0.58f);
+        draw_gradient_v(r, {0, 0, W, hz}, {12, 0, 46, 255}, {150, 24, 120, 255});
+        for (int i = 0; i < 40; ++i) {
+            float tw = 0.4f + 0.6f * std::abs(std::sin(I.time * 1.2f + i * 1.9f));
+            Uint8 b = (Uint8)(110 + 145 * tw * (0.5f + TREB));
+            draw_fill_rect(r, {(i * 977) % std::max(1, W), (i * 389) % std::max(1, hz * 2 / 3), 2, 2}, {b, b, b, 255});
+        }
+        int sunR = (int)(H * 0.34f * (1.0f + 0.06f * BASS + 0.04f * KICK));
+        int sunY = hz - (int)(sunR * 0.25f);
+        for (int dy = -sunR; dy <= sunR; ++dy) {
+            int y = sunY + dy;
+            if (y >= hz) break;
+            if (dy > 0) {
+                float band = (dy + I.spin * 6.0f) / std::max(4.0f, sunR / 5.0f);
+                float fr = band - std::floor(band);
+                if (fr < 0.15f + 0.5f * (dy / (float)sunR)) continue;
             }
-            TTF_Font* f = g_fonts.font(14, true, true);
-            if (f) draw_text_alpha(r, f, std::to_string(bit), {255,255,255,255}, cx-5, cy+radius+10, 255);
+            int hw = (int)std::sqrt((float)(sunR * sunR - dy * dy));
+            SDL_Color c = mix_colors({255, 235, 90, 255}, {255, 50, 150, 255}, (dy + sunR) / (2.0f * sunR));
+            draw_fill_rect(r, {W / 2 - hw, y, hw * 2, 1}, c);
         }
-        TTF_Font* bigf = g_fonts.font(48, true, true);
-        if (bigf) {
-            std::string value = std::to_string(counter);
-            int text_w = 0, text_h = 0;
-            TTF_SizeUTF8(bigf, value.c_str(), &text_w, &text_h);
-            draw_text_alpha(r, bigf, value, {200,255,200,255},
-                            W/2 - text_w/2, std::max(2, H/20), 255);
+        // mountains
+        for (int x = 0; x < W; x += 3) {
+            float m = std::sin(x * 0.011f + 1.0f) * 0.5f + std::sin(x * 0.027f + 2.0f) * 0.3f + std::sin(x * 0.06f) * 0.12f;
+            int mh = (int)(H * (0.09f + 0.07f * m + 0.03f * MID));
+            draw_fill_rect(r, {x, hz - mh, 3, mh}, {22, 6, 50, 255});
+            draw_fill_rect(r, {x, hz - mh, 3, 1}, {255, 70, 200, 255});
         }
+        draw_fill_rect(r, {0, hz, W, H - hz}, {14, 2, 34, 255});
+        // grid
+        float scroll = std::fmod(I.spin * 0.45f, 1.0f);
+        Uint8 ga = (Uint8)std::clamp((int)(150 + BASS * 105), 0, 255);
+        for (int i = 0; i < 10; ++i) {
+            float z = (i + scroll) / 10.0f;
+            int y = hz + (int)((H - hz) * z * z);
+            draw_line_c(r, 0, y, W, y, {(Uint8)(60 + 180 * z), 50, 255, ga});
+        }
+        for (int k = -12; k <= 12; ++k)
+            draw_line_c(r, W / 2 + k * 12 * (W / 600 + 1) / 4, hz, W / 2 + k * W / 6, H, {255, 60, 200, (Uint8)(ga * 0.8f)});
+        draw_fill_rect(r, {0, hz, W, 1}, {255, 120, 220, 255});
     } break;
     case 69: {
         if ((int)I.plasma.size() < 220) {
@@ -2221,44 +2652,62 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
     } break;
     case 74: {
         auto& nodes = I.cloth_nodes;
-        int ng = 18;
-        if (nodes.empty()) {
-            float left = W * 0.1f, top = H * 0.08f;
-            float span_x = W * 0.8f, span_y = H * 0.82f;
+        const int ng = 14;
+        float left = W * 0.1f, top = H * 0.1f;
+        float sx = W * 0.8f / (ng - 1), sy = H * 0.5f / (ng - 1);
+        if ((int)nodes.size() != ng * ng) {
+            nodes.clear();
             for (int y = 0; y < ng; ++y)
                 for (int x = 0; x < ng; ++x) {
-                    float nx = left + x * (span_x / (ng-1));
-                    float ny = top + y * (span_y / (ng-1));
+                    float nx = left + x * sx, ny = top + y * sy;
                     nodes.push_back({nx, ny, nx, ny});
                 }
         }
+        float wind = std::sin(I.time * 0.9f) * 0.25f + BASS * 0.8f + KICK * 1.5f;
         for (int y = 0; y < ng; ++y)
             for (int x = 0; x < ng; ++x) {
-                int i = y * ng + x;
-                auto& n = nodes[i];
-                if (y == 0) { n[0] = n[2]; n[1] = n[3]; continue; }
-                float vx = (n[0] - n[2]) * 0.98f;
-                float vy = (n[1] - n[3]) * 0.98f;
+                auto& n = nodes[y * ng + x];
+                if (y == 0) { n[0] = n[2] = left + x * sx; n[1] = n[3] = top; continue; }
+                float vx = (n[0] - n[2]) * 0.985f, vy = (n[1] - n[3]) * 0.985f;
                 n[2] = n[0]; n[3] = n[1];
-                n[0] += vx;
-                n[1] += vy + 0.15f;
+                n[0] += vx + wind * (0.4f + 0.6f * std::sin(I.time * 2 + y * 0.5f + x * 0.3f) * 0.5f + 0.2f) * 0.35f * y / ng;
+                n[1] += vy + 0.18f;
+            }
+        for (int it = 0; it < 6; ++it) {
+            auto solve = [&](int a, int b, float rest) {
+                auto& A = nodes[a]; auto& B = nodes[b];
+                float dx = B[0] - A[0], dy = B[1] - A[1];
+                float d = std::sqrt(dx * dx + dy * dy);
+                if (d < 1e-4f) return;
+                float diff = (d - rest) / d * 0.5f;
+                bool pa = a < ng, pb = b < ng;
+                if (pa && pb) return;
+                float wa = pa ? 0.0f : (pb ? 2.0f : 1.0f), wb = pb ? 0.0f : (pa ? 2.0f : 1.0f);
+                A[0] += dx * diff * wa; A[1] += dy * diff * wa;
+                B[0] -= dx * diff * wb; B[1] -= dy * diff * wb;
+            };
+            for (int y = 0; y < ng; ++y)
+                for (int x = 0; x < ng; ++x) {
+                    if (x + 1 < ng) solve(y * ng + x, y * ng + x + 1, sx);
+                    if (y + 1 < ng) solve(y * ng + x, (y + 1) * ng + x, sy);
+                }
+        }
+        for (int y = 0; y + 1 < ng; ++y)
+            for (int x = 0; x + 1 < ng; ++x) {
+                auto& a = nodes[y * ng + x]; auto& b = nodes[y * ng + x + 1];
+                auto& c = nodes[(y + 1) * ng + x]; auto& d = nodes[(y + 1) * ng + x + 1];
+                float shade = std::clamp(0.55f + (b[1] - a[1] + c[0] - a[0]) * 0.02f, 0.3f, 1.0f);
+                SDL_Color col = hsv_to_rgb(std::fmod(0.55f + x * 0.02f + y * 0.015f + I.hue_shift * 0.3f, 1.0f), 0.65f, shade);
+                draw_triangle(r, (int)a[0], (int)a[1], (int)b[0], (int)b[1], (int)c[0], (int)c[1], col);
+                draw_triangle(r, (int)b[0], (int)b[1], (int)d[0], (int)d[1], (int)c[0], (int)c[1], col);
             }
         for (int y = 0; y < ng; ++y)
             for (int x = 0; x < ng; ++x) {
-                int i = y * ng + x;
-                auto& n = nodes[i];
-                if (x + 1 < ng) {
-                    auto& rt = nodes[y * ng + (x+1)];
-                    draw_line_c(r, (int)n[0], (int)n[1], (int)rt[0], (int)rt[1], {180, 200, 255, 200});
-                }
-                if (y + 1 < ng) {
-                    auto& d = nodes[(y+1) * ng + x];
-                    draw_line_c(r, (int)n[0], (int)n[1], (int)d[0], (int)d[1], {180, 200, 255, 200});
-                }
+                auto& n = nodes[y * ng + x];
+                if (x + 1 < ng) { auto& o = nodes[y * ng + x + 1]; draw_line_c(r, (int)n[0], (int)n[1], (int)o[0], (int)o[1], {230, 240, 255, 120}); }
+                if (y + 1 < ng) { auto& o = nodes[(y + 1) * ng + x]; draw_line_c(r, (int)n[0], (int)n[1], (int)o[0], (int)o[1], {230, 240, 255, 120}); }
             }
-        for (auto& n : nodes) {
-            n[0] += std::sin(I.time * 2.0f + n[1] * 0.02f) * 0.05f;
-        }
+        draw_fill_rect(r, {(int)left - 4, (int)top - 4, (int)(W * 0.8f) + 8, 4}, {200, 180, 120, 255});
     } break;
     case 75: {
         int cx = W/2, cy = H/2;
@@ -2375,7 +2824,7 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
                     Uint8 dim = (Uint8)(60 + 100 * mag / 0.25f);
                     c = {dim, dim, (Uint8)(dim + 20), 255};
                 }
-                draw_filled_circle(r, px + step/2, py + step/2, step/2, c);
+                draw_fill_rect(r, {px, py, step, step}, c);
             }
         }
     } break;
@@ -2409,8 +2858,8 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
                     float d = dx*dx + dy*dy;
                     if (d < bestD) { bestD = d; best = i; }
                 }
-                SDL_Color c = hsv_to_rgb(best / (float)N + I.time * 0.03f, 0.7f, 0.9f);
-                draw_filled_circle(r, px + step/2, py + step/2, step/2, c);
+                SDL_Color c = hsv_to_rgb(std::fmod(best / (float)N + I.hue_shift, 1.0f), 0.7f, 0.9f);
+                draw_fill_rect(r, {px, py, step, step}, c);
             }
         for (auto& s : seeds)
             draw_filled_circle(r, (int)s[0], (int)s[1], 3, {255, 255, 255, 255});
@@ -2440,7 +2889,7 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
     default: break;
     }
 
-    if (v < 30 && v != 12) {
+    if (show_logo && v < 30 && v != 12) {
         SDL_Color tcol = {255,255,255,255};
         if (rand_float(0,1) > 0.97f) tcol = {255,0,0,255};
         int line_h = 22;
@@ -2471,7 +2920,7 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
     }
 
     SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
-    for (int i = 0; i < H; i += 4) SDL_RenderDrawLine(r, 0, i, W, i);
+    if (scanlines) for (int i = 0; i < H; i += 4) SDL_RenderDrawLine(r, 0, i, W, i);
 
     SDL_SetRenderTarget(r, nullptr);
     SDL_Rect dst = {rect.x, rect.y, rect.w, rect.h};
@@ -2496,7 +2945,7 @@ constexpr float STAR_ZFAR  = 90.0f;
 constexpr float STAR_ZNEAR = 0.6f;
 constexpr float STAR_SPEED = 10.0f;
 
-constexpr int   MAX_COMETS    = 4;
+constexpr int   MAX_COMETS    = 9;
 constexpr int   MAX_TRAIL     = 40;
 constexpr int   MAX_PARTICLES = 500;
 constexpr int   MAX_FRAGMENTS = 500;
@@ -2564,6 +3013,8 @@ struct BootScreen::Impl {
     bool   text_exploded    = false;
     double text_exploded_at = 0;
     double next_comet_at    = 0.35;
+    double next_streak_at   = 0.1;
+    std::vector<bootns::Comet> streaks;
 
     ~Impl() {
         if (logo_font) TTF_CloseFont(logo_font);
@@ -2686,7 +3137,43 @@ bool BootScreen::draw() {
         c.b = bootns::PALETTES[pal].b;
         c.size = rand_float(4.0f, 7.0f);
         I.comets.push_back(c);
-        I.next_comet_at = rand_float(0.4f, 0.9f);
+        I.next_comet_at = rand_float(0.15f, 0.45f);
+    }
+
+    // fast diagonal shooting stars
+    I.next_streak_at -= dt;
+    while (I.next_streak_at <= 0.0) {
+        bootns::Comet s;
+        float ang = rand_float(0.35f, 1.1f);
+        float spd = rand_float(700.0f, 1300.0f);
+        bool left = rand_int(0, 1) == 0;
+        s.x = left ? rand_float(-50.0f, I.W * 0.7f) : rand_float(I.W * 0.3f, I.W + 50.0f);
+        s.y = rand_float(-60.0f, I.H * 0.5f);
+        s.vx = std::cos(ang) * spd * (left ? 1.0f : -1.0f);
+        s.vy = std::sin(ang) * spd;
+        s.r = 255; s.g = (Uint8)rand_int(200, 255); s.b = (Uint8)rand_int(220, 255);
+        s.size = rand_float(1.5f, 3.0f);
+        I.streaks.push_back(s);
+        I.next_streak_at += rand_float(0.05f, 0.25f);
+    }
+    for (auto it = I.streaks.begin(); it != I.streaks.end();) {
+        it->x += it->vx * dt; it->y += it->vy * dt;
+        it->trail.push_back({it->x, it->y});
+        while ((int)it->trail.size() > 22) it->trail.erase(it->trail.begin());
+        if (it->x < -150 || it->x > I.W + 150 || it->y > I.H + 150) { it = I.streaks.erase(it); continue; }
+        size_t n = it->trail.size();
+        for (size_t i = 1; i < n; ++i) {
+            float f = (float)i / n;
+            SDL_SetRenderDrawColor(r_, it->r, it->g, it->b, (Uint8)(f * f * 230));
+            SDL_RenderDrawLine(r_, (int)it->trail[i-1].first, (int)it->trail[i-1].second,
+                                   (int)it->trail[i].first, (int)it->trail[i].second);
+            SDL_RenderDrawLine(r_, (int)it->trail[i-1].first + 1, (int)it->trail[i-1].second,
+                                   (int)it->trail[i].first + 1, (int)it->trail[i].second);
+        }
+        SDL_SetRenderDrawColor(r_, 255, 255, 255, 255);
+        SDL_Rect hd = {(int)it->x - 1, (int)it->y - 1, 3, 3};
+        SDL_RenderFillRect(r_, &hd);
+        ++it;
     }
 
     for (auto it = I.comets.begin(); it != I.comets.end(); ) {

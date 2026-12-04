@@ -1044,6 +1044,22 @@ void DSPEngine::effect_callback(int, void* stream, int len, void* udata) {
         bass_sum += self->bass_filter_l_ * self->bass_filter_l_ +
                     self->bass_filter_r_ * self->bass_filter_r_;
     }
+    float mid_sum = 0.0f, treble_sum = 0.0f;
+    float lp2_alpha = 1.0f - std::exp(
+        -2.0f * (float)M_PI * 2500.0f / std::max(1, buf.sample_rate));
+    for (int frame = 0; frame < buf.frames; ++frame) {
+        float m = (buf.data[frame * 2] + buf.data[frame * 2 + 1]) * (0.5f / 32768.0f);
+        self->bass_mono_filter_ += bass_alpha * (m - self->bass_mono_filter_);
+        self->mid_filter_ += lp2_alpha * (m - self->mid_filter_);
+        float mid = self->mid_filter_ - self->bass_mono_filter_;
+        float hi = m - self->mid_filter_;
+        mid_sum += mid * mid;
+        treble_sum += hi * hi;
+    }
+    float mid_rms = buf.frames > 0 ? std::sqrt(mid_sum / buf.frames) : 0.0f;
+    float tre_rms = buf.frames > 0 ? std::sqrt(treble_sum / buf.frames) : 0.0f;
+    self->mid_level_.store(std::max(mid_rms, self->mid_level_.load() * 0.82f));
+    self->treble_level_.store(std::max(tre_rms, self->treble_level_.load() * 0.82f));
     float rms = samples > 0 ? std::sqrt(sum / samples) : 0.0f;
     float bass_rms = samples > 0 ? std::sqrt(bass_sum / samples) : 0.0f;
     float prior = self->output_level_.load();

@@ -562,6 +562,8 @@ public:
     void  set_stereo_width(float w);
     float output_level() const { return output_level_.load(); }
     float bass_level() const { return bass_level_.load(); }
+    float mid_level() const { return mid_level_.load(); }
+    float treble_level() const { return treble_level_.load(); }
 
     static void SDLCALL effect_callback(int chan, void* stream, int len, void* udata);
 
@@ -571,6 +573,10 @@ private:
     std::atomic<bool> bypassed_{false};
     std::atomic<float> output_level_{0.0f};
     std::atomic<float> bass_level_{0.0f};
+    std::atomic<float> mid_level_{0.0f};
+    std::atomic<float> treble_level_{0.0f};
+    float mid_filter_ = 0.0f;
+    float bass_mono_filter_ = 0.0f;
     float bass_filter_l_ = 0.0f;
     float bass_filter_r_ = 0.0f;
     int sample_rate_ = 44100;

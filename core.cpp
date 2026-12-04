@@ -68,7 +68,7 @@ struct TagLibSilencer {
 TagLibSilencer g_taglib_silencer;
 }
 
-const Theme THEME{};
+Theme THEME{};
 SDL_Window*   g_window   = nullptr;
 SDL_Renderer* g_renderer = nullptr;
 
@@ -231,19 +231,19 @@ void draw_outline_rect(SDL_Renderer* r, SDL_Rect rect, SDL_Color col, int th) {
     }
 }
 void draw_rounded_rect(SDL_Renderer* r, SDL_Rect rect, int radius, SDL_Color fill) {
+    radius = std::min(radius, std::min(rect.w, rect.h) / 2);
     if (radius <= 0) { draw_fill_rect(r, rect, fill); return; }
     SDL_SetRenderDrawBlendMode(r, fill.a < 255 ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
     SDL_SetRenderDrawColor(r, fill.r, fill.g, fill.b, fill.a);
+    // one span per row, so translucent fills never double-blend
     SDL_Rect mid = { rect.x, rect.y + radius, rect.w, rect.h - 2*radius };
-    SDL_RenderFillRect(r, &mid);
-    SDL_Rect top = { rect.x + radius, rect.y, rect.w - 2*radius, radius };
-    SDL_Rect bot = { rect.x + radius, rect.y + rect.h - radius, rect.w - 2*radius, radius };
-    SDL_RenderFillRect(r, &top);
-    SDL_RenderFillRect(r, &bot);
+    if (mid.h > 0) SDL_RenderFillRect(r, &mid);
     for (int dy = 0; dy < radius; ++dy) {
-        int dx = (int)std::sqrt((double)(radius*radius - (radius-dy-1)*(radius-dy-1)));
-        SDL_RenderDrawLine(r, rect.x + dx, rect.y + dy, rect.x + rect.w - dx - 1, rect.y + dy);
-        SDL_RenderDrawLine(r, rect.x + dx, rect.y + rect.h - dy - 1, rect.x + rect.w - dx - 1, rect.y + rect.h - dy - 1);
+        double ey = radius - dy - 0.5;
+        int inset = radius - (int)std::lround(std::sqrt(std::max(0.0, (double)radius*radius - ey*ey)));
+        int x0 = rect.x + inset, x1 = rect.x + rect.w - inset - 1;
+        SDL_RenderDrawLine(r, x0, rect.y + dy, x1, rect.y + dy);
+        SDL_RenderDrawLine(r, x0, rect.y + rect.h - dy - 1, x1, rect.y + rect.h - dy - 1);
     }
 }
 void draw_filled_circle(SDL_Renderer* r, int cx, int cy, int rad, SDL_Color col) {
@@ -295,6 +295,48 @@ void draw_blended_texture(SDL_Renderer* r, SDL_Texture* tex, SDL_Rect dst, uint8
     SDL_SetTextureAlphaMod(tex, alpha);
     SDL_RenderCopy(r, tex, nullptr, &dst);
     SDL_SetTextureAlphaMod(tex, 255);
+}
+
+void draw_shadow(SDL_Renderer* r, SDL_Rect rect, int radius, int spread) {
+    for (int i = spread; i >= 1; --i) {
+        uint8_t a = (uint8_t)(70 * (spread - i + 1) / (spread * spread + 1) + 4);
+        draw_rounded_rect(r, { rect.x - i, rect.y - i + spread / 2,
+                               rect.w + 2 * i, rect.h + 2 * i },
+                          radius + i, { 0, 0, 0, a });
+    }
+}
+void draw_panel(SDL_Renderer* r, SDL_Rect rect, int radius, SDL_Color fill,
+                SDL_Color border, bool shadow) {
+    if (shadow) draw_shadow(r, rect, radius, 8);
+    draw_rounded_rect(r, rect, radius, border);
+    draw_rounded_rect(r, { rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2 },
+                      std::max(0, radius - 1), fill);
+}
+void draw_gradient_v(SDL_Renderer* r, SDL_Rect rect, SDL_Color top, SDL_Color bottom) {
+    for (int i = 0; i < rect.h; ++i) {
+        SDL_Color c = mix_colors(top, bottom, rect.h > 1 ? (float)i / (rect.h - 1) : 0.0f);
+        draw_fill_rect(r, { rect.x, rect.y + i, rect.w, 1 }, c);
+    }
+}
+void draw_triangle(SDL_Renderer* r, int x1, int y1, int x2, int y2, int x3, int y3, SDL_Color col) {
+    SDL_SetRenderDrawBlendMode(r, col.a < 255 ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(r, col.r, col.g, col.b, col.a);
+    int ymin = std::min({y1, y2, y3}), ymax = std::max({y1, y2, y3});
+    for (int y = ymin; y <= ymax; ++y) {
+        float lo = 1e9f, hi = -1e9f;
+        auto edge = [&](int ax, int ay, int bx, int by) {
+            if (ay == by) {
+                if (ay == y) { lo = std::min({lo, (float)ax, (float)bx}); hi = std::max({hi, (float)ax, (float)bx}); }
+                return;
+            }
+            if ((y < std::min(ay, by)) || (y > std::max(ay, by))) return;
+            float t = (float)(y - ay) / (float)(by - ay);
+            float x = ax + t * (bx - ax);
+            lo = std::min(lo, x); hi = std::max(hi, x);
+        };
+        edge(x1, y1, x2, y2); edge(x2, y2, x3, y3); edge(x3, y3, x1, y1);
+        if (hi >= lo) SDL_RenderDrawLine(r, (int)std::floor(lo + 0.5f), y, (int)std::floor(hi + 0.5f), y);
+    }
 }
 
 namespace FileDialog {
@@ -585,7 +627,11 @@ void FontManager::render(SDL_Renderer* r, const std::string& text, int x, int y,
     auto it = text_cache_.find(key);
     if (it != text_cache_.end()) {
         const CachedText& ct = it->second;
-        if (ct.tex) { SDL_Rect dst = { x, y, ct.w, ct.h }; SDL_RenderCopy(r, ct.tex, nullptr, &dst); }
+        if (ct.tex) {
+            SDL_Rect dst = { x, y, ct.w, ct.h };
+            SDL_SetTextureAlphaMod(ct.tex, use_alpha_ ? color.a : 255);
+            SDL_RenderCopy(r, ct.tex, nullptr, &dst);
+        }
         return;
     }
     SDL_Color cc = { color.r, color.g, color.b, 255 };
@@ -603,7 +649,16 @@ void FontManager::render(SDL_Renderer* r, const std::string& text, int x, int y,
     CachedText ct{ tex, tw, th };
     text_cache_.emplace(std::move(key), ct);
     SDL_Rect dst = { x, y, tw, th };
+    SDL_SetTextureAlphaMod(tex, use_alpha_ ? color.a : 255);
     SDL_RenderCopy(r, tex, nullptr, &dst);
+}
+
+void FontManager::render_alpha(SDL_Renderer* r, const std::string& text, int x, int y,
+                               SDL_Color color, int size, bool bold, int max_width) {
+    if (color.a == 0) return;
+    use_alpha_ = true;
+    render(r, text, x, y, color, size, bold, max_width);
+    use_alpha_ = false;
 }
 
 void FontManager::measure(const std::string& text, int size, bool bold, int& out_w, int& out_h) {
@@ -924,8 +979,39 @@ double probe_duration_fallback_(const std::string& path, const std::string& ext)
 MetadataResult Metadata::read(const std::string& path) {
     MetadataResult m;
     if (path.find("::") != std::string::npos) {
+        std::string zp = path.substr(0, path.find("::"));
+        std::string inner = path.substr(path.find("::") + 2);
+        std::string ext = to_lower(fs::path(inner).extension().string());
+        fs::path tmp = fs::temp_directory_path() /
+            ("melroms_meta_" + std::to_string(fnv1a_hash(path)) + ext);
+        bool ok = false;
+        int err = 0;
+        zip_t* z = zip_open(zp.c_str(), ZIP_RDONLY, &err);
+        if (z) {
+            zip_stat_t st;
+            zip_file_t* zf = (zip_stat(z, inner.c_str(), 0, &st) == 0)
+                           ? zip_fopen(z, inner.c_str(), 0) : nullptr;
+            if (zf) {
+                std::ofstream out(tmp, std::ios::binary);
+                std::vector<char> buf(1 << 16);
+                zip_int64_t n;
+                while ((n = zip_fread(zf, buf.data(), buf.size())) > 0)
+                    out.write(buf.data(), n);
+                ok = (bool)out;
+                zip_fclose(zf);
+            }
+            zip_close(z);
+        }
+        if (ok) {
+            m = Metadata::read(tmp.string());
+            std::error_code ec; fs::remove(tmp, ec);
+            if (m.title.empty() || m.title == basename_no_ext(tmp.string()))
+                m.title = basename_no_ext(inner);
+            return m;
+        }
+        m.title = basename_no_ext(inner);
         m.duration = "??:??";
-        m.raw_duration = 180.0;
+        m.raw_duration = 0;
         return m;
     }
     std::string ext;
@@ -1438,7 +1524,7 @@ Track& MusicLibrary::lazy_load_metadata(Track& t) {
     if (t.is_youtube()) return t;
     if (t.path.empty()) return t;
 
-    bool need_title = t.title.empty();
+    bool need_title = t.title.empty() || t.album.empty();
     bool need_dur   = t.raw_duration <= 0 || t.duration_str.empty() || t.duration_str == "??:??";
     if (!need_title && !need_dur) return t;
 
@@ -1451,12 +1537,11 @@ Track& MusicLibrary::lazy_load_metadata(Track& t) {
         if (it != metadata_cache_.end()) { m = it->second; found = true; }
     }
 
-
-
     if (!found) return t;
 
     if (t.title.empty())       t.title        = m.title;
-    if (t.artist.empty())      t.artist       = m.artist;
+    if (m.artist != "Unknown Artist" && !m.artist.empty()) t.artist = m.artist;
+    else if (t.artist.empty()) t.artist       = m.artist;
     if (t.album.empty())       t.album        = m.album;
     if (t.raw_duration <= 0)   t.raw_duration = m.raw_duration;
     if (t.duration_str.empty() || t.duration_str == "??:??") t.duration_str = m.duration;
@@ -1557,12 +1642,13 @@ void MusicLibrary::save_cache() {
             for (auto& t : a.tracks) {
                 bool need_dur = t.raw_duration <= 0 || t.duration_str.empty() ||
                                 t.duration_str == "??:??";
-                if (!need_dur && !t.title.empty()) continue;
+                if (!need_dur && !t.title.empty() && !t.album.empty()) continue;
                 auto it = metadata_cache_.find(t.path);
                 if (it == metadata_cache_.end()) continue;
                 const auto& m = it->second;
                 if (t.title.empty()) t.title = m.title;
-                if (t.artist.empty()) t.artist = m.artist;
+                if (m.artist != "Unknown Artist" && !m.artist.empty()) t.artist = m.artist;
+                else if (t.artist.empty()) t.artist = m.artist;
                 if (t.album.empty()) t.album = m.album;
                 if (t.raw_duration <= 0) t.raw_duration = m.raw_duration;
                 if (t.duration_str.empty() || t.duration_str == "??:??")
@@ -1748,6 +1834,22 @@ void maybe_update_ytdlp_() {
             else std::cerr << "[YT] update check exit " << pr.exit_code << "\n";
         }, std::move(ytdlp)).detach();
     });
+}
+
+bool Metadata::video_size(const std::string& path, int& w, int& h) {
+    w = h = 0;
+    if (path.find("::") != std::string::npos) return false;
+    std::string cmd = "\"" + find_ffmpeg() + "\" -hide_banner -i \"" + path + "\"";
+    ProcResult pr = run_hidden(u8_to_w(cmd));
+    size_t v = pr.out.find("Video:");
+    if (v == std::string::npos) return false;
+    size_t eol = pr.out.find('\n', v);
+    std::string line = pr.out.substr(v, eol == std::string::npos ? std::string::npos : eol - v);
+    static const std::regex re(R"([ ,](\d{2,5})x(\d{2,5})[ ,\[])");
+    std::smatch m;
+    if (!std::regex_search(line, m, re)) return false;
+    w = std::stoi(m[1]); h = std::stoi(m[2]);
+    return w > 0 && h > 0;
 }
 
 std::vector<Track> search_youtube(const std::string& query, int limit) {

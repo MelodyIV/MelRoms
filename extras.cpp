@@ -273,19 +273,40 @@ void LyricsConfig::load(const std::string& path) {
         std::ifstream f(path);
         if (!f) return;
         json j; f >> j;
-        x = j.value("x", x);
-        y = j.value("y", y);
-        width = j.value("width", width);
-        height = j.value("height", height);
+        auto I = [&](const char* k, int& v, int lo, int hi) {
+            try { if (j.contains(k) && j[k].is_number()) v = std::clamp(j[k].get<int>(), lo, hi); } catch (...) {}
+        };
+        auto B = [&](const char* k, bool& v) {
+            try { if (j.contains(k) && j[k].is_boolean()) v = j[k].get<bool>(); } catch (...) {}
+        };
+        I("x", x, -5000, 5000); I("y", y, -5000, 5000);
+        I("width", width, 1, 10000); I("height", height, 1, 10000);
         alignment = j.value("alignment", alignment);
+        if (alignment != "left" && alignment != "right") alignment = "center";
         font_family = j.value("font_family", font_family);
-        font_size = j.value("font_size", font_size);
-        background_opacity = j.value("background_opacity", background_opacity);
-        show_shadow = j.value("show_shadow", show_shadow);
-        shadow_offset = j.value("shadow_offset", shadow_offset);
-        auto_scroll = j.value("auto_scroll", auto_scroll);
-        dynamic_color = j.value("dynamic_color", dynamic_color);
-        dynamic_shadow = j.value("dynamic_shadow", dynamic_shadow);
+        I("anchor", anchor, 10, 90); I("panel_inset", panel_inset, 0, 200);
+        I("pad_x", pad_x, 0, 200); I("pad_y", pad_y, 0, 200);
+        I("line_gap", line_gap, 0, 80); I("blank_height", blank_height, 0, 300);
+        I("font_size", font_size, 8, 96); I("current_scale", current_scale, 100, 300);
+        I("letter_spacing", letter_spacing, -3, 20); I("text_case", text_case, 0, 2);
+        B("bold_all", bold_all); B("bold_current", bold_current);
+        I("text_opacity", text_opacity, 0, 100); I("past_opacity", past_opacity, 0, 100);
+        I("fade_per_line", fade_per_line, 0, 100); I("min_opacity", min_opacity, 0, 100);
+        I("edge_fade", edge_fade, 0, 400);
+        I("background_opacity", background_opacity, 0, 255);
+        B("bg_gradient", bg_gradient); I("corner_radius", corner_radius, 0, 60);
+        I("border_width", border_width, 0, 10); I("media_dim", media_dim, 0, 100);
+        B("show_shadow", show_shadow); I("shadow_offset", shadow_offset, 0, 12);
+        I("shadow_opacity", shadow_opacity, 0, 100); I("outline_width", outline_width, 0, 6);
+        I("glow_radius", glow_radius, 0, 24); I("glow_opacity", glow_opacity, 0, 100);
+        B("glow_match", glow_match); I("highlight_mode", highlight_mode, 0, 3);
+        B("rainbow", rainbow); I("rainbow_speed", rainbow_speed, 1, 100);
+        B("dynamic_color", dynamic_color);
+        I("pulse", pulse, 0, 100); I("wave", wave, 0, 20); I("focus_shift", focus_shift, 0, 80);
+        B("smooth_scroll", smooth_scroll); I("scroll_speed", scroll_speed, 1, 40);
+        I("anim_speed", anim_speed, 0, 40);
+        B("auto_scroll", auto_scroll); B("show_hint", show_hint);
+        B("dynamic_shadow", dynamic_shadow);
 
         auto hex2rgb = [](const std::string& s, SDL_Color def) -> SDL_Color {
             if (s.size() < 7 || s[0] != '#') return def;
@@ -299,10 +320,16 @@ void LyricsConfig::load(const std::string& path) {
                      (Uint8)(hx(s[3])*16+hx(s[4])),
                      (Uint8)(hx(s[5])*16+hx(s[6])), 255 };
         };
-        current_line_color  = hex2rgb(j.value("current_line_color",  std::string("#b064fa")), current_line_color);
-        upcoming_line_color = hex2rgb(j.value("upcoming_line_color", std::string("#dcdce8")), upcoming_line_color);
-        background_color    = hex2rgb(j.value("background_color",    std::string("#222222")), background_color);
-        shadow_color        = hex2rgb(j.value("shadow_color",        std::string("#000000")), shadow_color);
+        auto C = [&](const char* k, SDL_Color& c) {
+            try {
+                if (j.contains(k) && j[k].is_string()) c = hex2rgb(j[k].get<std::string>(), c);
+            } catch (...) {}
+        };
+        C("current_line_color", current_line_color); C("upcoming_line_color", upcoming_line_color);
+        C("past_line_color", past_line_color); C("background_color", background_color);
+        C("gradient_color", gradient_color); C("shadow_color", shadow_color);
+        C("outline_color", outline_color); C("glow_color", glow_color);
+        C("border_color", border_color);
     } catch (...) {}
 }
 void LyricsConfig::save(const std::string& path) {
@@ -314,15 +341,32 @@ void LyricsConfig::save(const std::string& path) {
         };
         json j;
         j["x"] = x; j["y"] = y; j["width"] = width; j["height"] = height;
-        j["alignment"] = alignment; j["font_family"] = font_family; j["font_size"] = font_size;
-        j["background_opacity"] = background_opacity;
-        j["show_shadow"] = show_shadow; j["shadow_offset"] = shadow_offset;
-        j["auto_scroll"] = auto_scroll;
-        j["dynamic_color"] = dynamic_color; j["dynamic_shadow"] = dynamic_shadow;
-        j["current_line_color"]  = rgb2hex(current_line_color);
-        j["upcoming_line_color"] = rgb2hex(upcoming_line_color);
-        j["background_color"]    = rgb2hex(background_color);
-        j["shadow_color"]        = rgb2hex(shadow_color);
+        j["alignment"] = alignment; j["font_family"] = font_family;
+        auto I = [&](const char* k, int v) { j[k] = v; };
+        auto B = [&](const char* k, bool v) { j[k] = v; };
+        auto C = [&](const char* k, SDL_Color c) { j[k] = rgb2hex(c); };
+        I("anchor", anchor); I("panel_inset", panel_inset); I("pad_x", pad_x); I("pad_y", pad_y);
+        I("line_gap", line_gap); I("blank_height", blank_height);
+        I("font_size", font_size); I("current_scale", current_scale);
+        I("letter_spacing", letter_spacing); I("text_case", text_case);
+        B("bold_all", bold_all); B("bold_current", bold_current);
+        I("text_opacity", text_opacity); I("past_opacity", past_opacity);
+        I("fade_per_line", fade_per_line); I("min_opacity", min_opacity); I("edge_fade", edge_fade);
+        I("background_opacity", background_opacity); B("bg_gradient", bg_gradient);
+        I("corner_radius", corner_radius); I("border_width", border_width); I("media_dim", media_dim);
+        B("show_shadow", show_shadow); I("shadow_offset", shadow_offset);
+        I("shadow_opacity", shadow_opacity); I("outline_width", outline_width);
+        I("glow_radius", glow_radius); I("glow_opacity", glow_opacity); B("glow_match", glow_match);
+        I("highlight_mode", highlight_mode); B("rainbow", rainbow); I("rainbow_speed", rainbow_speed);
+        B("dynamic_color", dynamic_color); I("pulse", pulse); I("wave", wave);
+        I("focus_shift", focus_shift);
+        B("smooth_scroll", smooth_scroll); I("scroll_speed", scroll_speed); I("anim_speed", anim_speed);
+        B("auto_scroll", auto_scroll); B("show_hint", show_hint); B("dynamic_shadow", dynamic_shadow);
+        C("current_line_color", current_line_color); C("upcoming_line_color", upcoming_line_color);
+        C("past_line_color", past_line_color); C("background_color", background_color);
+        C("gradient_color", gradient_color); C("shadow_color", shadow_color);
+        C("outline_color", outline_color); C("glow_color", glow_color);
+        C("border_color", border_color);
         std::ofstream f(path);
         f << j.dump(2);
     } catch (...) {}
@@ -403,14 +447,22 @@ static bool save_to_track_(const fs::path& lyrics_folder,
     if (track_path.empty() || track_path.find("::") != std::string::npos) return false;
     std::string base = lyrics_track_stem_(track_path);
     if (base.empty()) return false;
+    std::string body = strip_melroms_markers_(content);
+    if (trim(body).empty()) return false;
+    // Three separate files so word-timed, line-timed and plain lyrics never overwrite each other.
+    static const std::regex word_tag(R"(\[w\d+:\d+(?:\.\d+)?\])");
+    static const std::regex line_tag(R"((^|\n)\s*\[t?\d+:\d+(?:\.\d+)?\])");
+    std::string suffix = ".txt";
+    if (std::regex_search(body, word_tag)) suffix = ".words.lrc";
+    else if (std::regex_search(body, line_tag)) suffix = ".lrc";
     try {
         fs::create_directories(lyrics_folder);
-        std::ofstream f(U8P_(join_path(lyrics_folder.string(), base + ".lrc")),
+        std::ofstream f(U8P_(join_path(lyrics_folder.string(), base + suffix)),
                         std::ios::binary);
         if (!f) return false;
         f << "[melroms-track-hash:" << track_hash_str_(track_path) << "]\n";
         f << "[melroms-track-name:" << base << "]\n";
-        f << strip_melroms_markers_(content);
+        f << body;
         return static_cast<bool>(f);
     } catch (const std::filesystem::filesystem_error&) {
         return false;
@@ -426,7 +478,8 @@ void LyricsEditor::flush_now() {
 void LyricsEditor::parse_content(const std::string& content) {
     lyrics_.clear();
     current_line_ = -1;
-    static const std::regex lrc_re(R"(^\[(\d+):(\d+(?:\.\d+)?)\])");
+    static const std::regex lrc_re(R"(^\[t?(\d+):(\d+(?:\.\d+)?)\])");
+    static const std::regex word_re(R"(\[w(\d+):(\d+(?:\.\d+)?)\])");
     static const std::regex lrc_meta(R"(^\s*\[[A-Za-z0-9_\-]+:[^\]]*\]\s*$)");
     std::istringstream ss(content);
     std::string line;
@@ -444,13 +497,43 @@ void LyricsEditor::parse_content(const std::string& content) {
             timestamps.push_back(mm * 60.0 + sec);
             text = text.substr(m.length());
         }
+        // word tags: [wmm:ss.cc] marks the start of the text that follows it
+        {
+            size_t nz = text.find_first_not_of(" \t");
+            text = nz == std::string::npos ? std::string() : text.substr(nz);
+        }
+        std::vector<LyricsWord> words;
+        if (text.find("[w") != std::string::npos) {
+            std::string plain;
+            size_t last = 0;
+            double cur_t = -1.0;
+            auto close_word = [&](const std::string& seg) {
+                if (cur_t >= 0.0 && !seg.empty()) {
+                    LyricsWord w; w.t = cur_t; w.start = (int)plain.size(); w.len = (int)seg.size();
+                    words.push_back(w);
+                }
+                plain += seg;
+            };
+            for (auto it = std::sregex_iterator(text.begin(), text.end(), word_re);
+                 it != std::sregex_iterator(); ++it) {
+                close_word(text.substr(last, (size_t)it->position() - last));
+                cur_t = std::stoi((*it)[1].str()) * 60.0 + std::stod((*it)[2].str());
+                last = (size_t)it->position() + (size_t)it->length();
+            }
+            close_word(text.substr(last));
+            if (!words.empty()) {
+                text = plain;
+                if (timestamps.empty()) timestamps.push_back(words.front().t);
+            }
+        }
         if (!timestamps.empty()) {
-            text = trim(text);
+            if (words.empty()) text = trim(text);
             for (double timestamp : timestamps) {
                 LyricsLine l;
                 l.has_timestamp = true;
                 l.timestamp = timestamp;
                 l.text = text;
+                l.words = words;
                 lyrics_.push_back(std::move(l));
             }
         } else if (!std::regex_match(t, lrc_meta)) {
@@ -522,7 +605,9 @@ bool LyricsEditor::load_lyrics_for_track(const std::string& path) {
 
     {
         std::string lrc = join_path(folder.string(), base + ".lrc");
+        std::string wlrc = join_path(folder.string(), base + ".words.lrc");
         std::string txt = join_path(folder.string(), base + ".txt");
+        if (fs::exists(U8P_(wlrc))) name_candidates.push_back(wlrc);
         if (fs::exists(U8P_(lrc))) name_candidates.push_back(lrc);
         if (fs::exists(U8P_(txt))) name_candidates.push_back(txt);
     }
@@ -557,30 +642,18 @@ bool LyricsEditor::load_lyrics_for_track(const std::string& path) {
     } catch (...) {}
 
 
-    for (auto& p : hash_matched) {
-        std::string ext = to_lower(fs::path(p).extension().string());
-        if (ext == ".lrc") { parse_lrc_file(p); return true; }
-    }
-    for (auto& p : hash_matched) {
-        parse_txt_file(p);
-        return true;
-    }
-
-    for (auto& p : name_candidates) {
-        std::string ext = to_lower(fs::path(p).extension().string());
-        if (ext == ".lrc") { parse_lrc_file(p); return true; }
-    }
-    for (auto& p : name_candidates) {
-        parse_txt_file(p);
-        return true;
-    }
-
-    for (auto& p : fuzzy_candidates) {
-        std::string ext = to_lower(fs::path(p).extension().string());
-        if (ext == ".lrc") { parse_lrc_file(p); return true; }
-    }
-    for (auto& p : fuzzy_candidates) {
-        parse_txt_file(p);
+    for (auto* group : {&hash_matched, &name_candidates, &fuzzy_candidates}) {
+        if (group->empty()) continue;
+        auto rank = [](const std::string& p) {
+            std::string l = to_lower(p);
+            if (l.size() >= 10 && l.compare(l.size() - 10, 10, ".words.lrc") == 0) return 0;
+            if (l.size() >= 4 && l.compare(l.size() - 4, 4, ".lrc") == 0) return 1;
+            return 2;
+        };
+        std::stable_sort(group->begin(), group->end(),
+                         [&](const std::string& a, const std::string& b) { return rank(a) < rank(b); });
+        const std::string& p = group->front();
+        if (rank(p) < 2) parse_lrc_file(p); else parse_txt_file(p);
         return true;
     }
     return false;
@@ -617,8 +690,18 @@ void LyricsEditor::load_current_lyrics() {
     std::ostringstream buf;
     for (size_t i = 0; i < lyrics_.size(); ++i) {
         auto& l = lyrics_[i];
-        if (l.has_timestamp) buf << "[" << format_time_mmss_cs(l.timestamp) << "] " << l.text;
-        else buf << l.text;
+        if (l.has_timestamp) buf << "[" << format_time_mmss_cs(l.timestamp) << "] ";
+        if (l.words.empty()) buf << l.text;
+        else {
+            size_t pos = 0;
+            for (auto& w : l.words) {
+                size_t st = std::min((size_t)w.start, l.text.size());
+                if (st > pos) buf << l.text.substr(pos, st - pos);
+                buf << "[w" << format_time_mmss_cs(w.t) << "]";
+                pos = st;
+            }
+            if (pos < l.text.size()) buf << l.text.substr(pos);
+        }
         if (i + 1 < lyrics_.size()) buf << "\n";
     }
     impl_->text_buf_ = buf.str();
@@ -698,21 +781,21 @@ void LyricsEditor::save_lyrics(bool silent) {
     sync_lyrics_from_text();
     impl_->last_parse_time_ = now_seconds();
     if (!silent) {
-        impl_->toast_ = "Saved " + basename_no_ext(impl_->editing_track_) + ".lrc";
+        impl_->toast_ = "Saved lyrics for " + basename_no_ext(impl_->editing_track_);
         impl_->toast_until_ = now_seconds() + 2.0;
     }
 }
 void LyricsEditor::auto_save() { save_lyrics(true); }
 
 void LyricsEditor::add_timestamp() {
-    if (!app_ || app_->current_track.empty()) return;
+    if (!app_) return;
     int pos = impl_->cursor_;
     int line_start = pos;
     while (line_start > 0 && impl_->text_buf_[line_start - 1] != '\n') line_start--;
     int line_end = pos;
     while (line_end < (int)impl_->text_buf_.size() && impl_->text_buf_[line_end] != '\n') line_end++;
 
-    static const std::regex lrc_prefix(R"(^\[\d+:\d+(?:\.\d+)?\]\s*)");
+    static const std::regex lrc_prefix(R"(^\[t?\d+:\d+(?:\.\d+)?\]\s*)");
     std::string line = impl_->text_buf_.substr(line_start, line_end - line_start);
     std::string cleaned = std::regex_replace(line, lrc_prefix, "");
 
@@ -731,6 +814,40 @@ void LyricsEditor::add_timestamp() {
         impl_->text_buf_.insert(impl_->cursor_, "\n");
         impl_->cursor_++;
     }
+    sync_lyrics_from_text();
+}
+void LyricsEditor::add_word_timestamp() {
+    if (!app_) return;
+    auto& buf = impl_->text_buf_;
+    int n = (int)buf.size();
+    int pos = std::clamp(impl_->cursor_, 0, n);
+    auto skip_blank = [&]() { while (pos < n && (buf[pos] == ' ' || buf[pos] == '\t')) ++pos; };
+    skip_blank();
+    if (pos < n && buf[pos] == '\n') { ++pos; skip_blank(); }
+
+    static const std::regex line_tag(R"(^\[t?\d+:\d+(?:\.\d+)?\]\s*)");
+    static const std::regex word_tag(R"(^\[w\d+:\d+(?:\.\d+)?\])");
+    int ls = pos;
+    while (ls > 0 && buf[ls - 1] != '\n') --ls;
+    std::smatch m;
+    if (pos == ls) {
+        std::string rest = buf.substr(pos, 40);
+        if (std::regex_search(rest, m, line_tag)) pos += (int)m.length();
+    }
+    {
+        std::string rest = buf.substr(pos, 24);
+        if (std::regex_search(rest, m, word_tag)) buf.erase(pos, m.length());
+    }
+    std::string tag = "[w" + format_time_mmss_cs(app_->current_track_position) + "]";
+    buf.insert(pos, tag);
+    pos += (int)tag.size();
+    n = (int)buf.size();
+    while (pos < n && buf[pos] != ' ' && buf[pos] != '\t' && buf[pos] != '\n' && buf[pos] != '[') ++pos;
+    skip_blank();
+    impl_->cursor_ = pos;
+    impl_->selection_anchor = -1;
+    impl_->dirty_ = true;
+    impl_->last_edit_time_ = now_seconds();
     sync_lyrics_from_text();
 }
 void LyricsEditor::wrap_melroms() {
@@ -887,7 +1004,7 @@ void LyricsEditor::open_search(const Track* track) {
 void LyricsEditor::close_search() {
     search_open = false;
 }
-void LyricsEditor::open_options()  { options_open = true; }
+void LyricsEditor::open_options()  { if (app_) app_->open_settings(3); }
 
 std::vector<LyricsEditor::SearchHit>
 LyricsEditor::search_local_files(const std::string& query) {
@@ -1210,168 +1327,456 @@ void LyricsEditor::load_search_hit(int idx) {
 }
 
 void LyricsEditor::draw_overlay(SDL_Renderer* r, SDL_Rect rc, SDL_Texture* album_surface) {
+    (void)album_surface;
     if (app_ == nullptr) return;
     if (!app_->show_lyrics_overlay) return;
     if (app_->current_track.empty()) return;
     if (app_->current_track != impl_->editing_track_) return;
-
     SDL_RenderSetClipRect(r, &rc);
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    draw_fill_rect(r, rc, {30, 30, 35, (Uint8)config.background_opacity});
+    render_lyrics(r, rc, lyrics_, current_line_, app_->current_track_position,
+                  has_timestamps(), state_, true);
+    SDL_RenderSetClipRect(r, nullptr);
+}
 
-    if (lyrics_.empty()) {
-        int tw, th;
-        g_fonts.measure("No lyrics loaded", config.font_size, false, tw, th);
-        g_fonts.render(r, "No lyrics loaded",
-                       rc.x + (rc.w - tw) / 2, rc.y + (rc.h - th) / 2,
-                       {200,200,220,255}, config.font_size, false);
-        SDL_RenderSetClipRect(r, nullptr);
+void LyricsEditor::draw_preview(SDL_Renderer* r, SDL_Rect rc) {
+    static const std::vector<LyricsLine> sample = {
+        {true, 0.0, "Welcome to your lyrics"}, {true, 3.0, "Every slider updates live"},
+        {true, 6.0, "Glow, outline and shadow"}, {true, 9.0, "Sweep the words as they play"},
+        {true, 12.0, "Make it look like you"}, {true, 15.0, "Premium, bro"},
+        {true, 18.0, "Keep the vibe going"}, {true, 21.0, "Last line, then we loop"}};
+    double pos = std::fmod(now_seconds(), 24.0);
+    int cur = -1;
+    for (size_t i = 0; i < sample.size(); ++i) if (sample[i].timestamp <= pos) cur = (int)i;
+    SDL_Rect old_clip; SDL_RenderGetClipRect(r, &old_clip);
+    bool had_clip = SDL_RenderIsClipEnabled(r) == SDL_TRUE;
+    SDL_Rect clip = rc;
+    if (had_clip) SDL_IntersectRect(&rc, &old_clip, &clip);
+    SDL_RenderSetClipRect(r, &clip);
+    draw_gradient_v(r, rc, {38, 30, 64, 255}, {14, 12, 26, 255});
+    render_lyrics(r, rc, sample, cur, pos, true, preview_state_, false);
+    SDL_RenderSetClipRect(r, had_clip ? &old_clip : nullptr);
+}
+
+namespace {
+int utf8_len_(unsigned char c) { return c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; }
+
+std::vector<std::string> utf8_split_(const std::string& s) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < s.size();) {
+        size_t n = std::min((size_t)utf8_len_((unsigned char)s[i]), s.size() - i);
+        out.push_back(s.substr(i, n));
+        i += n;
+    }
+    return out;
+}
+
+int row_inset_(int i, int h, int R) {
+    R = std::min(R, std::min(h / 2, 200));
+    if (R <= 0) return 0;
+    int d = i < R ? R - i : (i >= h - R ? i - (h - R - 1) : 0);
+    if (d <= 0) return 0;
+    float k = (float)R * R - (float)(d - 1) * (d - 1);
+    return R - (int)std::sqrt(std::max(0.0f, k));
+}
+
+void fill_panel_(SDL_Renderer* r, SDL_Rect p, int R, SDL_Color top, SDL_Color bot, bool grad) {
+    if (p.w <= 0 || p.h <= 0 || top.a == 0) return;
+    if (!grad) {
+        if (R > 0) draw_rounded_rect(r, p, R, top);
+        else draw_fill_rect(r, p, top);
+        return;
+    }
+    for (int i = 0; i < p.h; ++i) {
+        int in = row_inset_(i, p.h, R);
+        SDL_Color c = mix_colors(top, bot, p.h > 1 ? (float)i / (p.h - 1) : 0.0f);
+        c.a = top.a;
+        draw_fill_rect(r, {p.x + in, p.y + i, p.w - 2 * in, 1}, c);
+    }
+}
+
+void border_panel_(SDL_Renderer* r, SDL_Rect p, int R, int bw, SDL_Color c) {
+    if (bw <= 0 || p.w <= 2 * bw || p.h <= 2 * bw) return;
+    for (int i = 0; i < p.h; ++i) {
+        int o = row_inset_(i, p.h, R);
+        if (i < bw || i >= p.h - bw) {
+            draw_fill_rect(r, {p.x + o, p.y + i, p.w - 2 * o, 1}, c);
+        } else {
+            int n = bw + row_inset_(i - bw, p.h - 2 * bw, std::max(0, R - bw));
+            int span = std::max(bw, n - o);
+            draw_fill_rect(r, {p.x + o, p.y + i, span, 1}, c);
+            draw_fill_rect(r, {p.x + p.w - o - span, p.y + i, span, 1}, c);
+        }
+    }
+}
+
+SDL_Color quant_(SDL_Color c, Uint8 a) {
+    return {(Uint8)(c.r & 0xF8), (Uint8)(c.g & 0xF8), (Uint8)(c.b & 0xF8), a};
+}
+}
+
+void LyricsEditor::render_lyrics(SDL_Renderer* r, SDL_Rect rc, const std::vector<LyricsLine>& L,
+                                 int cur, double pos, bool timed, LyricsRenderState& S,
+                                 bool interactive) {
+    const LyricsConfig& C = config;
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+
+    double now = now_seconds();
+    float dt = S.last_t > 0 ? (float)std::clamp(now - S.last_t, 0.0, 0.1) : 0.016f;
+    S.last_t = now;
+
+    SDL_Rect panel = {rc.x + C.panel_inset, rc.y + C.panel_inset,
+                      rc.w - 2 * C.panel_inset, rc.h - 2 * C.panel_inset};
+    if (panel.w < 40 || panel.h < 30) panel = rc;
+
+    SDL_Color bg = C.background_color; bg.a = (Uint8)C.background_opacity;
+    fill_panel_(r, panel, C.corner_radius, bg, C.gradient_color, C.bg_gradient);
+    SDL_Color bc = C.border_color; bc.a = 255;
+    border_panel_(r, panel, C.corner_radius, C.border_width, bc);
+
+    SDL_Rect pclip = panel;
+    SDL_Rect cur_clip; bool had_clip = SDL_RenderIsClipEnabled(r) == SDL_TRUE;
+    if (had_clip) { SDL_RenderGetClipRect(r, &cur_clip); SDL_IntersectRect(&panel, &cur_clip, &pclip); }
+    SDL_RenderSetClipRect(r, &pclip);
+    auto restore_clip = [&]() { SDL_RenderSetClipRect(r, had_clip ? &cur_clip : nullptr); };
+
+    const int fs = C.font_size;
+    if (L.empty()) {
+        std::string msg = "No lyrics loaded";
+        int tw, th; g_fonts.measure(msg, fs, false, tw, th);
+        g_fonts.render_alpha(r, msg, panel.x + (panel.w - tw) / 2, panel.y + (panel.h - th) / 2,
+                             with_alpha(C.upcoming_line_color, 160), fs, false);
+        restore_clip();
         return;
     }
 
-    bool timed = has_timestamps();
-    SDL_Color cur_col = config.current_line_color;
-    SDL_Color up_col  = config.upcoming_line_color;
-    SDL_Color sh_col  = config.shadow_color;
-    (void)album_surface;
+    SDL_Rect tr = {panel.x + C.pad_x, panel.y + C.pad_y, panel.w - 2 * C.pad_x, panel.h - 2 * C.pad_y};
+    if (tr.w < 40) { tr.x = panel.x + 4; tr.w = std::max(40, panel.w - 8); }
+    if (tr.h < 20) { tr.y = panel.y + 4; tr.h = std::max(20, panel.h - 8); }
+    const int max_w = tr.w;
+    const int spacing = C.letter_spacing;
 
-    int fw, fh;
-    g_fonts.measure("A", config.font_size, false, fw, fh);
-    if (fh <= 0) fh = config.font_size + 4;
-    int line_h = fh + 4;
-
-    int pad_x = 10;
-    int max_w = rc.w - pad_x * 2;
-    if (max_w < 60) max_w = 60;
-
-    int max_vis = rc.h / line_h;
-    if (max_vis < 1) max_vis = 1;
-    if (max_vis > 60) max_vis = 60;
-
-    int src_start, src_end;
-    if (timed && current_line_ >= 0) {
-        src_start = std::max(0, current_line_ - 8);
-        src_end   = std::min((int)lyrics_.size(), current_line_ + 20);
-    } else if (timed) {
-        src_start = 0;
-        src_end   = std::min((int)lyrics_.size(), 20);
-    } else {
-        int max_start = std::max(0, (int)lyrics_.size() - 1);
-        app_->lyrics_scroll_offset = std::clamp(app_->lyrics_scroll_offset, 0, max_start);
-        src_start = app_->lyrics_scroll_offset;
-        src_end   = std::min((int)lyrics_.size(), src_start + 20);
-    }
-
-    struct VLine { int src; std::string text; };
-    std::vector<VLine> vlines;
-
-    auto push_wrapped = [&](int src_idx, const std::string& raw) {
-        if (raw.empty()) { vlines.push_back({src_idx, ""}); return; }
-        int tw, th;
-        g_fonts.measure(raw, config.font_size, false, tw, th);
-        if (tw <= max_w) { vlines.push_back({src_idx, raw}); return; }
-
-        std::istringstream ws(raw);
-        std::string word, cur;
-        while (ws >> word) {
-            std::string test = cur.empty() ? word : (cur + " " + word);
-            int wtest, htest;
-            g_fonts.measure(test, config.font_size, false, wtest, htest);
-            if (wtest <= max_w) { cur = test; continue; }
-            if (!cur.empty()) { vlines.push_back({src_idx, cur}); cur.clear(); }
-
-            int ww, wh;
-            g_fonts.measure(word, config.font_size, false, ww, wh);
-            if (ww > max_w) {
-                std::string piece;
-                for (int offset = 0; offset < (int)word.size();) {
-                    int next = utf8_next_offset_(word, offset);
-                    std::string unit = word.substr(offset, next - offset);
-                    std::string try_p = piece + unit;
-                    int pw, ph;
-                    g_fonts.measure(try_p, config.font_size, false, pw, ph);
-                    if (pw > max_w && !piece.empty()) {
-                        vlines.push_back({src_idx, piece});
-                        piece.clear();
-                    }
-                    piece += unit;
-                    offset = next;
-                }
-                if (!piece.empty()) cur = piece;
-            } else {
-                cur = word;
-            }
-        }
-        if (!cur.empty()) vlines.push_back({src_idx, cur});
+    auto apply_case = [&](std::string s) {
+        if (C.text_case == 0) return s;
+        for (auto& ch : s) if ((unsigned char)ch < 128)
+            ch = (char)(C.text_case == 1 ? std::toupper((unsigned char)ch) : std::tolower((unsigned char)ch));
+        return s;
+    };
+    auto measure_w = [&](const std::string& s, int size, bool bold) {
+        int tw = 0, th = 0;
+        g_fonts.measure(s, size, bold, tw, th);
+        if (spacing != 0 && !s.empty()) tw += spacing * (int)(utf8_split_(s).size() - 1);
+        return std::max(0, tw);
     };
 
-    for (int i = src_start; i < src_end; ++i)
-        push_wrapped(i, lyrics_[i].text);
+    int fw, fh;
+    g_fonts.measure("Ag", fs, C.bold_all, fw, fh);
+    if (fh <= 0) fh = fs + 4;
+    const int vgap = std::max(0, C.line_gap / 2);
 
-    if (vlines.empty()) { SDL_RenderSetClipRect(r, nullptr); return; }
-
-    int focus = -1;
-    if (timed && current_line_ >= 0) {
-        for (int v = 0; v < (int)vlines.size(); ++v) {
-            if (vlines[v].src == current_line_) { focus = v; break; }
+    uint64_t key = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) { key = (key ^ v) * 1099511628211ULL; };
+    mix(fs); mix(max_w); mix(C.text_case); mix(C.bold_all); mix((uint64_t)(spacing + 100));
+    mix(C.line_gap); mix(C.blank_height); mix(L.size());
+    for (const auto& l : L) mix(fnv1a_hash(l.text));
+    if (key != S.key) {
+        S.key = key;
+        S.wrapped.assign(L.size(), {});
+        S.ypos.assign(L.size(), 0);
+        S.heights.assign(L.size(), 0);
+        int y = 0;
+        for (size_t i = 0; i < L.size(); ++i) {
+            std::string raw = apply_case(L[i].text);
+            auto& out = S.wrapped[i];
+            if (raw.empty()) {
+                S.ypos[i] = y;
+                S.heights[i] = (fh + C.line_gap) * C.blank_height / 100;
+                y += S.heights[i];
+                continue;
+            }
+            if (measure_w(raw, fs, C.bold_all) <= max_w) {
+                out.push_back(raw);
+            } else {
+                std::istringstream ws(raw);
+                std::string word, curl;
+                auto flush = [&]() { if (!curl.empty()) { out.push_back(curl); curl.clear(); } };
+                while (ws >> word) {
+                    std::string test = curl.empty() ? word : curl + " " + word;
+                    if (measure_w(test, fs, C.bold_all) <= max_w) { curl = test; continue; }
+                    flush();
+                    if (measure_w(word, fs, C.bold_all) <= max_w) { curl = word; continue; }
+                    std::string piece;
+                    for (const auto& cp : utf8_split_(word)) {
+                        if (!piece.empty() && measure_w(piece + cp, fs, C.bold_all) > max_w) {
+                            out.push_back(piece); piece.clear();
+                        }
+                        piece += cp;
+                    }
+                    curl = piece;
+                }
+                flush();
+                if (out.empty()) out.push_back(raw);
+            }
+            int n = (int)out.size();
+            S.ypos[i] = y;
+            S.heights[i] = n * fh + (n - 1) * vgap + C.line_gap;
+            y += S.heights[i];
         }
-        if (focus < 0) focus = 0;
+        S.total_h = y;
+    }
+    if (S.act.size() != L.size()) S.act.assign(L.size(), 0.0f);
+
+    float bass_now = 0.0f;
+    if (app_) bass_now = std::clamp(app_->dsp.bass_level() * 5.0f, 0.0f, 1.0f);
+    S.bass += (bass_now - S.bass) * (bass_now > S.bass ? 0.5f : 0.12f);
+
+    const float anchor_y = tr.h * C.anchor / 100.0f;
+    float target = 0;
+    if (timed) {
+        int ci = std::clamp(cur, 0, (int)L.size() - 1);
+        target = S.ypos[ci] + S.heights[ci] * 0.5f - C.line_gap * 0.5f - anchor_y;
+    } else if (interactive && app_) {
+        int off = std::clamp(app_->lyrics_scroll_offset, 0, (int)L.size() - 1);
+        app_->lyrics_scroll_offset = off;
+        target = (float)S.ypos[off];
+    }
+    if (!S.scroll_init || !C.smooth_scroll) { S.scroll_y = target; S.scroll_init = true; }
+    else S.scroll_y += (target - S.scroll_y) * (1.0f - std::exp(-C.scroll_speed * 0.6f * dt));
+
+    float ak = C.anim_speed <= 0 ? 1.0f : 1.0f - std::exp(-C.anim_speed * dt * 0.8f);
+    for (size_t i = 0; i < L.size(); ++i) {
+        float t = (timed && (int)i == cur) ? 1.0f : 0.0f;
+        S.act[i] += (t - S.act[i]) * ak;
+        if (std::abs(t - S.act[i]) < 0.003f) S.act[i] = t;
     }
 
-    int vis_start, vis_end;
-    if (timed && focus >= 0) {
-        int half = max_vis / 2;
-        vis_start = focus - half;
-        if (vis_start < 0) vis_start = 0;
-        if (vis_start + max_vis > (int)vlines.size())
-            vis_start = std::max(0, (int)vlines.size() - max_vis);
-        vis_end = std::min((int)vlines.size(), vis_start + max_vis);
-    } else if (timed) {
-        vis_start = 0;
-        vis_end   = std::min((int)vlines.size(), max_vis);
-    } else {
-        int max_vs = std::max(0, (int)vlines.size() - max_vis);
-        if (app_->lyrics_scroll_offset > max_vs) app_->lyrics_scroll_offset = max_vs;
-        vis_start = app_->lyrics_scroll_offset;
-        vis_end   = std::min((int)vlines.size(), vis_start + max_vis);
-    }
-
-    int total = (vis_end - vis_start) * line_h;
-    int y0 = rc.y + (rc.h - total) / 2;
-
-    for (int v = vis_start; v < vis_end; ++v) {
-        const VLine& vl = vlines[v];
-        bool is_cur = timed && (vl.src == current_line_);
-        SDL_Color col = is_cur ? cur_col : up_col;
-        int tw, th;
-        g_fonts.measure(vl.text, config.font_size, false, tw, th);
-
-        int x;
-        if (config.alignment == "left")        x = rc.x + pad_x;
-        else if (config.alignment == "right")  x = rc.x + rc.w - tw - pad_x;
-        else                                   x = rc.x + (rc.w - tw) / 2;
-        if (x < rc.x + 2) x = rc.x + 2;
-        if (x + tw > rc.x + rc.w - 2) x = rc.x + rc.w - tw - 2;
-
-        int y = y0 + (v - vis_start) * line_h;
-        if (y + th < rc.y) continue;
-        if (y > rc.y + rc.h) continue;
-
-        if (config.show_shadow) {
-            g_fonts.render(r, vl.text,
-                           x + config.shadow_offset,
-                           y + config.shadow_offset,
-                           sh_col, config.font_size, false);
+    float progress = 1.0f;
+    if (timed && cur >= 0 && cur < (int)L.size()) {
+        double t0 = L[cur].timestamp, t1 = t0 + 4.0;
+        for (size_t k = cur + 1; k < L.size(); ++k)
+            if (L[k].has_timestamp && L[k].timestamp > t0) { t1 = L[k].timestamp; break; }
+        progress = (float)std::clamp((pos - t0) / std::max(0.2, t1 - t0), 0.0, 1.0);
+        const auto& W = L[cur].words;
+        const std::string& lt = L[cur].text;
+        if (!W.empty() && !lt.empty()) {
+            int idx = -1;
+            for (size_t k = 0; k < W.size(); ++k) if (pos >= W[k].t) idx = (int)k;
+            if (idx < 0) progress = 0.0f;
+            else if (C.highlight_mode == 3) {
+                auto tokens = [](const std::string& s) {
+                    int n = 0; bool in = false;
+                    for (char ch : s) { bool sp = ch == ' ' || ch == '\t'; if (!sp && !in) ++n; in = !sp; }
+                    return n;
+                };
+                int total = std::max(1, tokens(lt));
+                int done = tokens(lt.substr(0, std::min(lt.size(), (size_t)(W[idx].start + W[idx].len))));
+                progress = std::clamp((done - 0.5f) / total, 0.0f, 1.0f);
+            } else {
+                double wend = idx + 1 < (int)W.size() ? W[idx + 1].t : std::max(W[idx].t + 0.6, t1);
+                float wp = (float)std::clamp((pos - W[idx].t) / std::max(0.05, wend - W[idx].t), 0.0, 1.0);
+                progress = std::clamp((W[idx].start + wp * W[idx].len) / (float)lt.size(), 0.0f, 1.0f);
+            }
         }
-        g_fonts.render(r, vl.text, x, y, col, config.font_size, false);
     }
 
-    if (!timed && (int)vlines.size() > max_vis) {
-        g_fonts.render(r, "[wheel to scroll]", rc.x + 6, rc.y + rc.h - 18,
-                       {140,140,160,255}, 10, false);
+    const float anchor_screen = tr.y + anchor_y;
+    const float time_s = (float)now;
+    const bool use_hl = C.highlight_mode != 0;
+
+    for (size_t i = 0; i < L.size(); ++i) {
+        const auto& vls = S.wrapped[i];
+        if (vls.empty()) continue;
+        float top = tr.y + S.ypos[i] - S.scroll_y;
+        float bottom = top + S.heights[i];
+        if (bottom < panel.y - 8 || top > panel.y + panel.h + 8) continue;
+
+        float act = S.act[i];
+        bool is_past = timed && cur >= 0 && (int)i < cur;
+        float center = (top + bottom) * 0.5f;
+
+        float fade = 1.0f;
+        if (timed) {
+            float dl = std::abs(center - anchor_screen) / (float)std::max(1, fh + C.line_gap);
+            fade = std::clamp(1.0f - dl * C.fade_per_line / 100.0f, C.min_opacity / 100.0f, 1.0f);
+        }
+        float base_a = fade * (is_past ? C.past_opacity / 100.0f : 1.0f);
+        float a = base_a + (1.0f - base_a) * act;
+        if (C.edge_fade > 0) {
+            float et = std::clamp((center - panel.y) / (float)C.edge_fade, 0.0f, 1.0f);
+            float eb = std::clamp((panel.y + panel.h - center) / (float)C.edge_fade, 0.0f, 1.0f);
+            a *= et * eb;
+        }
+        a *= C.text_opacity / 100.0f;
+        if (a <= 0.01f) continue;
+
+        SDL_Color cur_col = C.current_line_color;
+        if (C.rainbow)
+            cur_col = hsv_to_rgb(std::fmod(time_s * C.rainbow_speed / 100.0f + i * 0.035f, 1.0f), 0.6f, 1.0f);
+        if (C.dynamic_color) cur_col = mix_colors(cur_col, {255, 255, 255, 255}, S.bass * 0.6f * act);
+        SDL_Color rest = is_past ? C.past_line_color : C.upcoming_line_color;
+        bool line_hl = use_hl && timed && (int)i == cur && act > 0.02f;
+        SDL_Color filled = mix_colors(rest, cur_col, line_hl ? 1.0f : act);
+
+        float scale = 1.0f + (C.current_scale / 100.0f - 1.0f) * act;
+        int line_fs = (int)std::lround(fs * scale + act * C.pulse / 100.0f * S.bass * fs * 0.18f);
+        bool bold = C.bold_all || (C.bold_current && act > 0.5f);
+
+        int nl = (int)vls.size();
+        std::vector<int> widths(nl);
+        int total_w = 0;
+        int fit_fs = line_fs;
+        for (int guard = 0; guard < 24; ++guard) {
+            total_w = 0;
+            int widest = 0;
+            for (int j = 0; j < nl; ++j) {
+                widths[j] = measure_w(vls[j], fit_fs, bold);
+                widest = std::max(widest, widths[j]);
+                total_w += widths[j];
+            }
+            if (widest <= max_w || fit_fs <= std::max(8, fs / 2)) break;
+            --fit_fs;
+        }
+        line_fs = fit_fs;
+        int th_line = 0, tmp = 0;
+        g_fonts.measure("Ag", line_fs, bold, tmp, th_line);
+
+        float shift = C.focus_shift * act;
+        float fill_w = progress * (float)total_w;
+        float acc_w = 0;
+
+        for (int j = 0; j < nl; ++j) {
+            const std::string& txt = vls[j];
+            int tw = widths[j];
+            int x;
+            if (C.alignment == "left")       x = tr.x + (int)shift;
+            else if (C.alignment == "right") x = tr.x + tr.w - tw - (int)shift;
+            else                             x = tr.x + (tr.w - tw) / 2;
+            x = std::clamp(x, tr.x - 4, std::max(tr.x - 4, tr.x + tr.w - tw + 4));
+            int y = (int)(top + j * (fh + vgap) + fh * 0.5f - th_line * 0.5f);
+            if (y + th_line < panel.y || y > panel.y + panel.h) { acc_w += tw; continue; }
+
+            bool per_char = spacing != 0 || (C.wave > 0 && act > 0.05f);
+
+            auto draw_run = [&](const std::string& s, int px, int py, SDL_Color col, float alpha,
+                                size_t first_cp, bool wave_on) {
+                if (alpha <= 0.01f) return;
+                SDL_Color qc = quant_(col, (Uint8)std::clamp((int)(alpha * 255), 0, 255));
+                if (!per_char) { g_fonts.render_alpha(r, s, px, py, qc, line_fs, bold); return; }
+                auto parts = utf8_split_(s);
+                int cx = px;
+                for (size_t k = 0; k < parts.size(); ++k) {
+                    int yo = 0;
+                    if (wave_on && C.wave > 0)
+                        yo = (int)std::lround(std::sin(time_s * 4.0f + (first_cp + k) * 0.55f) * C.wave * act);
+                    g_fonts.render_alpha(r, parts[k], cx, py + yo, qc, line_fs, bold);
+                    int cw, ch; g_fonts.measure(parts[k], line_fs, bold, cw, ch);
+                    cx += cw + spacing;
+                }
+            };
+
+            if (C.glow_radius > 0 && act > 0.05f) {
+                SDL_Color gc = C.glow_match ? filled : C.glow_color;
+                float ga = a * act * C.glow_opacity / 100.0f * 0.22f;
+                for (int ring = 1; ring <= 2; ++ring) {
+                    int rad = std::max(1, C.glow_radius * ring / 2);
+                    for (int d = 0; d < 8; ++d) {
+                        float ang = d * 0.785398f;
+                        draw_run(txt, x + (int)std::lround(std::cos(ang) * rad),
+                                 y + (int)std::lround(std::sin(ang) * rad), gc, ga, 0, false);
+                    }
+                }
+            }
+            if (C.outline_width > 0) {
+                int w = C.outline_width;
+                for (int d = 0; d < 8; ++d) {
+                    float ang = d * 0.785398f;
+                    draw_run(txt, x + (int)std::lround(std::cos(ang) * w),
+                             y + (int)std::lround(std::sin(ang) * w), C.outline_color, a, 0, false);
+                }
+            }
+            if (C.show_shadow && C.shadow_offset > 0)
+                draw_run(txt, x + C.shadow_offset, y + C.shadow_offset, C.shadow_color,
+                         a * C.shadow_opacity / 100.0f, 0, false);
+
+            if (!line_hl) {
+                draw_run(txt, x, y, filled, a, 0, true);
+            } else {
+                float frac = std::clamp((fill_w - acc_w) / (float)std::max(1, tw), 0.0f, 1.0f);
+                if (C.highlight_mode == 1) {
+                    draw_run(txt, x, y, rest, a, 0, true);
+                    int cw = (int)(tw * frac);
+                    if (cw > 0) {
+                        SDL_Rect hc = {x - 6, y - 4, cw + 6, th_line + 8};
+                        SDL_Rect inter;
+                        if (SDL_IntersectRect(&hc, &pclip, &inter)) {
+                            SDL_RenderSetClipRect(r, &inter);
+                            draw_run(txt, x, y, filled, a, 0, true);
+                            SDL_RenderSetClipRect(r, &pclip);
+                        }
+                    }
+                } else {
+                    auto parts = utf8_split_(txt);
+                    size_t n = parts.size(), upto = 0;
+                    if (C.highlight_mode == 2) {
+                        upto = (size_t)std::ceil(frac * n);
+                    } else {
+                        size_t words = 1;
+                        for (size_t k = 0; k < n; ++k) if (parts[k] == " ") ++words;
+                        size_t want = (size_t)std::ceil(frac * words), seen = 0;
+                        if (want >= words) upto = n;
+                        else for (size_t k = 0; k < n; ++k) {
+                            if (parts[k] == " ") { if (++seen >= want) break; }
+                            upto = k + 1;
+                        }
+                    }
+                    upto = std::min(upto, n);
+                    std::string head, tail;
+                    for (size_t k = 0; k < n; ++k) (k < upto ? head : tail) += parts[k];
+                    int hw = measure_w(head, line_fs, bold);
+                    if (!head.empty()) draw_run(head, x, y, filled, a, 0, true);
+                    if (!tail.empty()) draw_run(tail, x + hw + (head.empty() ? 0 : spacing), y,
+                                                rest, a, upto, true);
+                }
+            }
+            acc_w += tw;
+        }
     }
 
-    SDL_RenderSetClipRect(r, nullptr);
+    if (interactive && C.show_hint && !timed) {
+        g_fonts.render_alpha(r, "[wheel to scroll]", panel.x + 8, panel.y + panel.h - 18,
+                             {140, 140, 160, 200}, 10, false);
+    }
+    restore_clip();
+}
+
+static void draw_lyric_line_colored_(SDL_Renderer* r, const std::string& line, int x, int y, int size) {
+    static const std::regex ts_re(R"(^\[t?\d+:\d+(?:\.\d+)?\]$)");
+    static const std::regex wd_re(R"(^\[w\d+:\d+(?:\.\d+)?\]$)");
+    size_t run_start = 0;
+    auto flush = [&](size_t end, SDL_Color col) {
+        if (end <= run_start) return;
+        int off = 0, d = 0;
+        if (run_start > 0) g_fonts.measure(line.substr(0, run_start), size, false, off, d);
+        g_fonts.render(r, line.substr(run_start, end - run_start), x + off, y, col, size, false);
+        run_start = end;
+    };
+    size_t i = 0;
+    while (i < line.size()) {
+        if (line[i] == '[') {
+            size_t j = line.find(']', i);
+            if (j != std::string::npos) {
+                flush(i, THEME.col_title);
+                std::string tag = line.substr(i, j - i + 1);
+                SDL_Color c = std::regex_match(tag, ts_re) ? THEME.col_time
+                            : std::regex_match(tag, wd_re) ? THEME.col_word_tag
+                                                           : THEME.col_tag;
+                flush(j + 1, c);
+                i = j + 1;
+                continue;
+            }
+        }
+        ++i;
+    }
+    flush(line.size(), THEME.col_title);
 }
 
 void LyricsEditor::draw_editor(SDL_Renderer* r, int w, int h) {
@@ -1387,13 +1792,13 @@ void LyricsEditor::draw_editor(SDL_Renderer* r, int w, int h) {
 
     SDL_Rect tb2 = { panel.x, panel.y + 34, panel.w, 34 };
     draw_fill_rect(r, tb2, THEME.sidebar);
-    const char* labs[] = {"+ TS", "[MelRoms]", "-5s", "+5s", "Search", "DeDupe", "Options", "Tags v"};
-    SDL_Color cols[] = {THEME.nowplaying, {255,150,255,255}, THEME.text,
+    const char* labs[] = {"+ TS", "[MelRoms]", "-5s", "+5s", "Search", "DeDupe", "Options", "Tags v", "+ Word"};
+    SDL_Color cols[] = {THEME.col_time, THEME.col_tag, THEME.text,
                         THEME.text, THEME.text, {150,220,255,255},
-                        THEME.sidebar_accent, THEME.accent_green};
+                        THEME.sidebar_accent, THEME.accent_green, THEME.col_word_tag};
     int bx = panel.x + 8;
     int tag_menu_x = panel.x + 8;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 9; ++i) {
         int tw, th;
         g_fonts.measure(labs[i], 12, false, tw, th);
         SDL_Rect rr = { bx, tb2.y + 6, tw + 16, 22 };
@@ -1475,8 +1880,10 @@ void LyricsEditor::draw_editor(SDL_Renderer* r, int w, int h) {
         int li = impl_->scroll_ + i;
         if (li < 0 || li >= (int)lines.size()) continue;
         int y = ed.y + 6 + i * line_h;
-        g_fonts.render(r, lines[li], ed.x + 10, y, THEME.text,
-                       EDITOR_FONT_SIZE, false);
+        if (li == cursor_line)
+            draw_fill_rect(r, {ed.x + 1, y - 2, ed.w - 2, line_h}, THEME.row_select);
+        else if (li % 2) draw_fill_rect(r, {ed.x + 1, y - 2, ed.w - 2, line_h}, THEME.row_alt);
+        draw_lyric_line_colored_(r, lines[li], ed.x + 10, y, EDITOR_FONT_SIZE);
     }
 
     if (impl_->cursor_visible &&
@@ -1992,6 +2399,8 @@ bool LyricsEditor::handle_event(const SDL_Event& e, int w, int h) {
             }
             return true;
         }
+        if (app_ && app_->prefs.matches("add_word_timestamp", k, mod)) { add_word_timestamp(); return true; }
+        if (app_ && app_->prefs.matches("add_timestamp", k, mod)) { add_timestamp(); return true; }
         if (mod & KMOD_CTRL) {
             if (k == SDLK_a) {
                 impl_->selection_anchor = 0;
@@ -2038,6 +2447,7 @@ bool LyricsEditor::handle_event(const SDL_Event& e, int w, int h) {
             }
             if (k == SDLK_s) { save_lyrics(false); return true; }
             if (k == SDLK_t) { add_timestamp(); return true; }
+            if (k == SDLK_w) { add_word_timestamp(); return true; }
         }
         if (k == SDLK_BACKSPACE) {
             if (has_selection_(impl_->text_buf_, impl_->cursor_, impl_->selection_anchor)) {
@@ -2183,7 +2593,7 @@ bool LyricsEditor::handle_event(const SDL_Event& e, int w, int h) {
                     int line_end = impl_->cursor_;
                     while (line_end < (int)impl_->text_buf_.size() && impl_->text_buf_[line_end] != '\n') line_end++;
                     std::string line = impl_->text_buf_.substr(line_start, line_end - line_start);
-                    static const std::regex timestamp_prefix(R"(^\[\d+:\d+(?:\.\d+)?\]\s*)");
+                    static const std::regex timestamp_prefix(R"(^\[t?\d+:\d+(?:\.\d+)?\]\s*)");
                     static const std::regex section_prefix(R"(^\[(?:intro|verse|pre-chorus|chorus|refrain|bridge|instrumental|solo|breakdown|build|drop|outro|spoken|ad-lib)\]\s*)", std::regex::icase);
                     std::smatch match;
                     std::string timestamp;
@@ -2208,8 +2618,8 @@ bool LyricsEditor::handle_event(const SDL_Event& e, int w, int h) {
             impl_->tag_menu_open_ = false;
         }
         int bx = panel.x + 8;
-        const char* labs[] = {"+ TS", "[MelRoms]", "-5s", "+5s", "Search", "DeDupe", "Options", "Tags v"};
-        for (int i = 0; i < 8; ++i) {
+        const char* labs[] = {"+ TS", "[MelRoms]", "-5s", "+5s", "Search", "DeDupe", "Options", "Tags v", "+ Word"};
+        for (int i = 0; i < 9; ++i) {
             int tw, th; g_fonts.measure(labs[i], 12, false, tw, th);
             SDL_Rect rr = { bx, tb2.y + 6, tw + 16, 22 };
             if (mx >= rr.x && mx < rr.x + rr.w &&
@@ -2223,6 +2633,7 @@ bool LyricsEditor::handle_event(const SDL_Event& e, int w, int h) {
                     case 5: dedupe_lyrics(); break;
                     case 6: open_options(); break;
                     case 7: impl_->tag_menu_open_ = true; break;
+                    case 8: add_word_timestamp(); break;
                 }
                 return true;
             }
@@ -2343,7 +2754,15 @@ static void read_props_(PropertiesEditor::Impl* I, const std::string& path) {
 #else
     TagLib::FileRef f(path.c_str());
 #endif
-    std::string sz = format_size((int64_t)fs::file_size(U8P_(path)));
+    std::string sz;
+    try { sz = format_size((int64_t)fs::file_size(U8P_(path))); } catch (...) { sz = "?"; }
+    TagLib::PropertyMap pm0;
+    if (!f.isNull() && f.file()) pm0 = f.file()->properties();
+    auto pget = [&](const std::string& k) -> std::string {
+        auto it = pm0.find(k);
+        if (it == pm0.end() || it->second.isEmpty()) return "";
+        return it->second.front().to8Bit(true);
+    };
     auto add = [&](std::vector<PropertiesEditor::Field>& v,
                    const std::string& label, const std::string& key,
                    const std::string& val) {
@@ -2356,9 +2775,16 @@ static void read_props_(PropertiesEditor::Impl* I, const std::string& path) {
         artist = t->artist().to8Bit(true);
         album  = t->album().to8Bit(true);
         genre  = t->genre().to8Bit(true);
-        date   = std::to_string(t->year());
+        if (t->year() > 0) date = std::to_string(t->year());
         if (t->track() > 0) track = std::to_string(t->track());
     }
+    if (title.empty())  title  = pget("TITLE");
+    if (artist.empty()) artist = pget("ARTIST");
+    if (album.empty())  album  = pget("ALBUM");
+    if (genre.empty())  genre  = pget("GENRE");
+    if (date.empty())   date   = pget("DATE");
+    if (track.empty())  track  = pget("TRACKNUMBER");
+    disc = pget("DISCNUMBER");
     add(I->basic, "Title:",  "TITLE",  title);
     add(I->basic, "Artist:", "ARTIST", artist);
     add(I->basic, "Album:",  "ALBUM",  album);
@@ -2381,7 +2807,9 @@ static void read_props_(PropertiesEditor::Impl* I, const std::string& path) {
         add(I->extended, "Lyricist:",       "LYRICIST",     get("LYRICIST"));
         add(I->extended, "Copyright:",      "COPYRIGHT",    get("COPYRIGHT"));
         add(I->extended, "Encoder:",        "ENCODEDBY",    get("ENCODEDBY"));
-        add(I->extended, "Comment:",        "COMMENT",      get("COMMENT"));
+        add(I->extended, "Comment:",        "COMMENT",
+            !get("COMMENT").empty() ? get("COMMENT")
+                : (f.tag() ? f.tag()->comment().to8Bit(true) : std::string()));
         add(I->extended, "Publisher:",      "LABEL",        get("LABEL"));
         add(I->extended, "BPM:",            "BPM",          get("BPM"));
         add(I->extended, "ISRC:",           "ISRC",         get("ISRC"));
@@ -2430,10 +2858,11 @@ static void save_props_(PropertiesEditor::Impl* I) {
         else if (b.key == "TRACKNUMBER") { try { t->setTrack(std::stoi(v)); } catch (...) {} }
     }
     auto pm = f.file()->properties();
-    for (auto& e : I->extended) {
+    for (auto& b : I->basic) {
+        if (b.key != "DISCNUMBER") continue;
         TagLib::StringList lst;
-        lst.append(TagLib::String(e.value, TagLib::String::UTF8));
-        pm.replace(e.key.c_str(), lst);
+        if (!b.value.empty()) lst.append(TagLib::String(b.value, TagLib::String::UTF8));
+        pm.replace("DISCNUMBER", lst);
     }
     for (auto& c : I->custom) {
         TagLib::StringList lst;
@@ -2448,8 +2877,7 @@ static void save_props_(PropertiesEditor::Impl* I) {
 void PropertiesEditor::draw(SDL_Renderer* r, int w, int h) {
     if (!open_) return;
     SDL_Rect panel = { (w - 820) / 2, (h - 700) / 2, 820, 700 };
-    draw_fill_rect(r, panel, {15, 15, 20, 245});
-    draw_outline_rect(r, panel, THEME.accent, 1);
+    draw_panel(r, panel, 12, {15, 15, 20, 248}, {70, 70, 100, 255});
 
     SDL_Rect tb = { panel.x, panel.y, panel.w, 34 };
     draw_fill_rect(r, tb, {26, 26, 30, 255});
@@ -2614,9 +3042,41 @@ void Preferences::set_defaults() {
     keybinds["toggle_visualizer"]    = kb(SDLK_v, KMOD_CTRL);
     keybinds["toggle_search"]        = kb(SDLK_f, KMOD_CTRL);
     keybinds["add_timestamp"]        = kb(SDLK_t, KMOD_CTRL);
+    keybinds["add_word_timestamp"]   = kb(SDLK_w, KMOD_CTRL);
     keybinds["toggle_video_display"] = kb(SDLK_m, KMOD_CTRL);
     visualizer_fps = 60;
 }
+const std::vector<ThemeField>& theme_fields() {
+    static const std::vector<ThemeField> f = {
+        {"bg", "Window background", &Theme::bg},
+        {"sidebar", "Sidebar / panels", &Theme::sidebar},
+        {"list_bg", "List background", &Theme::list_bg},
+        {"header_bg", "Header bars", &Theme::header_bg},
+        {"menu_bg", "Menus and dialogs", &Theme::menu_bg},
+        {"border", "Borders", &Theme::border},
+        {"text", "Main text", &Theme::text},
+        {"text_dim", "Dim text", &Theme::text_dim},
+        {"accent", "Accent / selection", &Theme::accent},
+        {"accent_light", "Accent (light)", &Theme::accent_light},
+        {"accent_green", "Success / toggle on", &Theme::accent_green},
+        {"nowplaying", "Now playing", &Theme::nowplaying},
+        {"blurple", "Buttons and hover", &Theme::blurple},
+        {"sidebar_accent", "Section headings", &Theme::sidebar_accent},
+        {"search_accent", "Queued / search", &Theme::search_accent},
+        {"col_title", "List: title", &Theme::col_title},
+        {"col_artist", "List: artist", &Theme::col_artist},
+        {"col_album", "List: album", &Theme::col_album},
+        {"col_time", "List: time / lyric stamp", &Theme::col_time},
+        {"col_number", "List: row numbers", &Theme::col_number},
+        {"col_tag", "Lyric editor: tags", &Theme::col_tag},
+        {"col_word_tag", "Lyric editor: word stamps", &Theme::col_word_tag},
+        {"row_alt", "Alternate row stripe", &Theme::row_alt},
+        {"row_line", "Row divider lines", &Theme::row_line},
+        {"row_select", "Selected row", &Theme::row_select},
+    };
+    return f;
+}
+
 void Preferences::load_config() {
     std::string home = get_env("USERPROFILE");
     if (home.empty()) home = get_env("HOME");
@@ -2648,6 +3108,38 @@ void Preferences::load_config() {
                 }
                 continue;
             }
+            auto geti = [&](const char* n, int& dst, int lo, int hi) {
+                if (k != n) return false;
+                if (v.is_number_integer()) dst = std::clamp(v.get<int>(), lo, hi);
+                return true;
+            };
+            auto getb = [&](const char* n, bool& dst) {
+                if (k != n) return false;
+                if (v.is_boolean()) dst = v.get<bool>();
+                return true;
+            };
+            if (geti("art_opacity", art_opacity, 0, 100) ||
+                geti("video_opacity", video_opacity, 0, 100) ||
+                geti("art_dim", art_dim, 0, 100) ||
+                geti("vis_opacity", vis_opacity, 0, 100) ||
+                geti("vis_sensitivity", vis_sensitivity, 20, 300) ||
+                geti("vis_cycle_seconds", vis_cycle_seconds, 3, 120) ||
+                getb("vis_scanlines", vis_scanlines) ||
+                getb("vis_logo", vis_logo) ||
+                getb("vis_auto_cycle", vis_auto_cycle)) continue;
+            if (k.rfind("theme_", 0) == 0) {
+                if (v.is_array() && v.size() >= 3) {
+                    for (auto& tf : theme_fields())
+                        if (k == std::string("theme_") + tf.key) {
+                            SDL_Color& c = THEME.*(tf.member);
+                            c.r = (Uint8)std::clamp(v[0].get<int>(), 0, 255);
+                            c.g = (Uint8)std::clamp(v[1].get<int>(), 0, 255);
+                            c.b = (Uint8)std::clamp(v[2].get<int>(), 0, 255);
+                            if (v.size() >= 4) c.a = (Uint8)std::clamp(v[3].get<int>(), 0, 255);
+                        }
+                }
+                continue;
+            }
             if (!keybinds.count(k)) continue;
             if (v.is_array() && v.size() == 2) {
                 keybinds[k].key  = v[0].get<int>();
@@ -2670,6 +3162,20 @@ void Preferences::save_config() {
         if (!library_path.empty())   j["library_path"] = library_path;
         if (!cookies_path.empty())   j["cookies_path"] = cookies_path;
         j["visualizer_fps"] = visualizer_fps;
+        j["art_opacity"] = art_opacity; j["video_opacity"] = video_opacity;
+        j["art_dim"] = art_dim; j["vis_opacity"] = vis_opacity;
+        j["vis_sensitivity"] = vis_sensitivity; j["vis_cycle_seconds"] = vis_cycle_seconds;
+        j["vis_scanlines"] = vis_scanlines; j["vis_logo"] = vis_logo;
+        j["vis_auto_cycle"] = vis_auto_cycle;
+        {
+            const Theme def{};
+            for (auto& tf : theme_fields()) {
+                const SDL_Color& c = THEME.*(tf.member);
+                const SDL_Color& d = def.*(tf.member);
+                if (c.r == d.r && c.g == d.g && c.b == d.b && c.a == d.a) continue;
+                j[std::string("theme_") + tf.key] = json::array({c.r, c.g, c.b, c.a});
+            }
+        }
         std::ofstream f(config_path);
         f << j.dump(2);
     } catch (...) {}
@@ -2688,7 +3194,12 @@ bool Preferences::matches(const std::string& action, int key, int mods) const {
     if (it == keybinds.end()) return false;
     auto& b = it->second;
     if (b.key != key) return false;
-    int need = b.mods;
-    int got  = mods & (KMOD_CTRL | KMOD_SHIFT | KMOD_ALT);
+    int need = 0, got = 0;
+    if (b.mods & KMOD_CTRL)  need |= 1;
+    if (b.mods & KMOD_SHIFT) need |= 2;
+    if (b.mods & KMOD_ALT)   need |= 4;
+    if (mods & KMOD_CTRL)  got |= 1;
+    if (mods & KMOD_SHIFT) got |= 2;
+    if (mods & KMOD_ALT)   got |= 4;
     return need == got;
 }

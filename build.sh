@@ -13,7 +13,7 @@ UCRT="${UCRT_PREFIX:-/ucrt64}"
 command -v g++     >/dev/null || die "g++ not on PATH"
 command -v objcopy >/dev/null || die "objcopy not on PATH"
 
-EXE_ARG="MelRoms-Qwen.exe"; INSTALL_FOLDER_ARG="MelRoms-Qwen"; SHORTCUT_ARG="MelRoms-Qwen"; DEBUG=0; STRIP=1
+EXE_ARG="MelRomsInstaller.exe"; INSTALL_FOLDER_ARG="MelRoms-Player"; SHORTCUT_ARG="MelRoms-Player"; DEBUG=0; STRIP=1
 for a in "$@"; do
     case "$a" in
         -d|--debug) DEBUG=1; STRIP=0 ;;

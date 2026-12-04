@@ -69,8 +69,22 @@ struct Theme {
     SDL_Color button_gradient_start = {85, 57, 204, 255};
     SDL_Color button_gradient_end   = {88, 101, 242, 255};
     SDL_Color glow                  = {255, 150, 150, 100};
+    // content colours
+    SDL_Color col_title             = {205, 200, 245, 255};
+    SDL_Color col_artist            = {140, 160, 255, 255};
+    SDL_Color col_album             = {190, 130, 255, 255};
+    SDL_Color col_time              = {120, 190, 240, 255};
+    SDL_Color col_number            = {90, 85, 140, 255};
+    SDL_Color col_tag               = {176, 100, 250, 255};
+    SDL_Color col_word_tag          = {114, 137, 218, 255};
+    SDL_Color row_alt               = {114, 137, 218, 10};
+    SDL_Color row_line              = {88, 80, 160, 40};
+    SDL_Color row_select            = {140, 90, 230, 50};
 };
-extern const Theme THEME;
+extern Theme THEME;
+
+struct ThemeField { const char* key; const char* label; SDL_Color Theme::* member; };
+const std::vector<ThemeField>& theme_fields();
 
 std::string sanitize_filename(const std::string& name);
 std::string format_size(int64_t bytes);
@@ -100,6 +114,10 @@ void draw_filled_circle(SDL_Renderer*, int cx, int cy, int r, SDL_Color);
 void draw_circle_ring  (SDL_Renderer*, int cx, int cy, int r, int thickness, SDL_Color);
 void draw_line_c       (SDL_Renderer*, int x1,int y1,int x2,int y2, SDL_Color);
 void draw_blended_texture(SDL_Renderer* r, SDL_Texture* tex, SDL_Rect dst, uint8_t alpha);
+void draw_shadow(SDL_Renderer*, SDL_Rect, int radius, int spread);
+void draw_panel(SDL_Renderer*, SDL_Rect, int radius, SDL_Color fill, SDL_Color border, bool shadow = true);
+void draw_gradient_v(SDL_Renderer*, SDL_Rect, SDL_Color top, SDL_Color bottom);
+void draw_triangle(SDL_Renderer*, int x1,int y1,int x2,int y2,int x3,int y3, SDL_Color);
 
 struct Track {
     std::string path;
@@ -135,6 +153,18 @@ public:
     static bool get_to_file(const std::string& url, const fs::path& out_path);
 };
 
+namespace Updater {
+    enum class State { Idle, Checking, Available, Downloading, Ready, UpToDate, Failed };
+    State state();
+    std::string message();
+    void check(bool manual);      // async; manual=true always reports the result
+    void start_download();        // async; installer launches via launch_if_ready()
+    bool launch_if_ready();       // true when the installer was started and the app should exit
+    bool needs_attention();       // prompt is visible
+    void draw(SDL_Renderer*, int w, int h);
+    bool handle_event(const SDL_Event&);
+}
+
 namespace FileDialog {
     std::string open_file(const std::string& title,
                           const char* filter = "Media\0*.mp3;*.flac;*.m4a;*.mp4;*.wav;*.ogg;*.aiff;*.aif;*.webm\0All\0*.*\0");
@@ -151,9 +181,12 @@ public:
     TTF_Font* font(int size, bool bold=false, bool mono=false);
     void render(SDL_Renderer* r, const std::string& text, int x, int y, SDL_Color color,
                 int size = 13, bool bold = false, int max_width = -1);
+    void render_alpha(SDL_Renderer* r, const std::string& text, int x, int y, SDL_Color color,
+                      int size = 13, bool bold = false, int max_width = -1);
     void measure(const std::string& text, int size, bool bold, int& out_w, int& out_h);
     void shutdown();
 private:
+    bool use_alpha_ = false;
     std::unordered_map<std::string, TTF_Font*> cache_;
     struct CachedText { SDL_Texture* tex = nullptr; int w = 0, h = 0; };
     std::unordered_map<std::string, CachedText> text_cache_;
@@ -195,6 +228,7 @@ private:
 class Metadata {
 public:
     static MetadataResult read(const std::string& path);
+    static bool video_size(const std::string& path, int& w, int& h);
     static std::vector<uint8_t> read_cover(const std::string& path);
     static SDL_Texture* read_cover_texture(SDL_Renderer* r, const std::string& path);
 };
@@ -405,9 +439,14 @@ public:
     void update_auto_cycle();
     void set_fps_limit(int fps);
     void set_audio_level(float level, float bass_level);
+    void set_audio_bands(float bass, float mid, float treble);
     void draw(SDL_Renderer* r, SDL_Rect rect);
     bool auto_cycle = true;
     double auto_cycle_speed = 10.0;
+    float opacity = 1.0f;
+    float sensitivity = 1.0f;
+    bool scanlines = true;
+    bool show_logo = true;
     struct Impl;
 private:
     std::unique_ptr<Impl> impl_;
@@ -427,24 +466,96 @@ private:
     double duration_ = 3.0;
 };
 
-struct LyricsLine { bool has_timestamp = false; double timestamp = 0.0; std::string text; };
+struct LyricsWord { double t = 0.0; int start = 0; int len = 0; };
+struct LyricsLine {
+    bool has_timestamp = false; double timestamp = 0.0; std::string text;
+    std::vector<LyricsWord> words;
+};
 struct LyricsConfig {
+    // legacy geometry, kept so old config files still load
     int x = 10, y = 11, width = 300, height = 300;
-    std::string alignment = "center";
     std::string font_family = "Arial";
-    int font_size = 14;
+
+    // layout
+    std::string alignment = "center";
+    int anchor = 50;            // vertical position of the current line, percent
+    int panel_inset = 0;
+    int pad_x = 16, pad_y = 12;
+    int line_gap = 8;
+    int blank_height = 60;      // percent of a normal line
+
+    // typography
+    int font_size = 18;
+    int current_scale = 125;    // percent
+    int letter_spacing = 0;
+    int text_case = 0;          // 0 normal, 1 UPPER, 2 lower
+    bool bold_all = false;
+    bool bold_current = true;
+
+    // colors
     SDL_Color current_line_color  = {0xb0,0x64,0xfa,255};
     SDL_Color upcoming_line_color = {0xdc,0xdc,0xe8,255};
-    SDL_Color background_color    = {0x22,0x22,0x22,255};
+    SDL_Color past_line_color     = {0x96,0x96,0xaa,255};
+    SDL_Color background_color    = {0x16,0x16,0x22,255};
+    SDL_Color gradient_color      = {0x00,0x00,0x00,255};
     SDL_Color shadow_color        = {0,0,0,255};
-    int  background_opacity = 165;
+    SDL_Color outline_color       = {0,0,0,255};
+    SDL_Color glow_color          = {0xb0,0x64,0xfa,255};
+    SDL_Color border_color        = {0xb0,0x64,0xfa,255};
+
+    // opacity and fade
+    int text_opacity = 100;
+    int past_opacity = 55;
+    int fade_per_line = 18;
+    int min_opacity = 25;
+    int edge_fade = 48;
+
+    // background panel
+    int  background_opacity = 140;   // 0..255
+    bool bg_gradient = false;
+    int  corner_radius = 10;
+    int  border_width = 0;
+    int  media_dim = 24;             // percent of black over the cover/video
+
+    // effects
     bool show_shadow = true;
-    int  shadow_offset = 1;
+    int  shadow_offset = 2;
+    int  shadow_opacity = 80;
+    int  outline_width = 0;
+    int  glow_radius = 0;
+    int  glow_opacity = 60;
+    bool glow_match = true;
+    int  highlight_mode = 1;         // 0 off, 1 sweep, 2 letters, 3 words
+    bool rainbow = false;
+    int  rainbow_speed = 30;
+    bool dynamic_color = false;      // flashes brighter on the beat
+    int  pulse = 0;
+    int  wave = 0;
+    int  focus_shift = 0;
+
+    // animation and behaviour
+    bool smooth_scroll = true;
+    int  scroll_speed = 10;
+    int  anim_speed = 12;
     bool auto_scroll = true;
-    bool dynamic_color = false;
-    bool dynamic_shadow = true;
+    bool show_hint = true;
+    bool dynamic_shadow = true;      // legacy
+
+    void reset() { *this = LyricsConfig(); }
     void load(const std::string& path);
     void save(const std::string& path);
+};
+
+struct LyricsRenderState {
+    std::vector<float> act;
+    std::vector<std::vector<std::string>> wrapped;
+    std::vector<int> ypos, heights;
+    int total_h = 0;
+    uint64_t key = 0;
+    float scroll_y = 0;
+    bool scroll_init = false;
+    float bass = 0;
+    double last_t = 0;
 };
 
 class LyricsEditor {
@@ -469,12 +580,16 @@ public:
     void close_search();
     void open_options();
     void add_timestamp();
+    void add_word_timestamp();
     void wrap_melroms();
     void dedupe_lyrics();
     void load_current_lyrics();
     void update();
     bool running() const { return editor_open; }
     void draw_overlay(SDL_Renderer*, SDL_Rect overlay_rect, SDL_Texture* album_art);
+    void draw_preview(SDL_Renderer*, SDL_Rect rc);
+    void save_config() { config.save(config_path_); }
+    bool animating() const { return !lyrics_.empty(); }
     void draw_editor(SDL_Renderer*, int win_w, int win_h);
     void draw_search(SDL_Renderer*, int win_w, int win_h);
     void draw_options(SDL_Renderer*, int win_w, int win_h);
@@ -492,6 +607,9 @@ private:
     class App* app_;
     std::vector<LyricsLine> lyrics_;
     int current_line_ = -1;
+    LyricsRenderState state_, preview_state_;
+    void render_lyrics(SDL_Renderer*, SDL_Rect rc, const std::vector<LyricsLine>& lines,
+                       int cur, double pos, bool timed, LyricsRenderState& S, bool interactive);
     std::string config_path_;
     std::string last_track_;
     void parse_content(const std::string& content);
@@ -576,6 +694,15 @@ public:
     std::string yt_folder;
     std::string cookies_path;
     int visualizer_fps = 60;
+    int art_opacity = 100;
+    int video_opacity = 100;
+    int art_dim = 15;
+    int vis_opacity = 100;
+    int vis_sensitivity = 100;
+    bool vis_scanlines = true;
+    bool vis_logo = true;
+    bool vis_auto_cycle = true;
+    int vis_cycle_seconds = 10;
     void load_config();
     void save_config();
     void set_defaults();
@@ -586,8 +713,26 @@ public:
     SDL_Rect cookies_btn_rect{};
 };
 
+struct SettingsInput {
+    int  tab = 0;
+    float scroll[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    bool down = false, pressed = false;
+    float wheel = 0;
+    int  active_id = -1;
+    int  open_color_id = -1;
+    float hsv[3] = {0, 0, 0};
+    bool save_prefs = false, save_lyrics = false;
+    std::string pending;
+};
+
 class App {
 public:
+    struct RecJob {
+        std::string key, seed_id, artist, title;
+        bool append = false;
+        int known = 0;
+        std::vector<std::string> known_ids;
+    };
     App();
     ~App();
     void run();
@@ -715,6 +860,35 @@ public:
     std::thread recommendations_worker_;
     std::atomic<bool> recommendations_worker_done_{true};
 
+    std::string rec_seed_key_, rec_seed_id_;
+    std::string recommendations_pending_seed_id_;
+    bool recommendations_pending_append_ = false;
+    int  rec_current_idx_ = -1;
+    float rec_scroll_ = 0.0f;
+    bool rec_exhausted_ = false;
+    bool rec_wait_next_ = false;
+    std::atomic<bool> rec_loading_{false};
+    bool playing_from_rec_ = false;
+    bool rec_job_queued_ = false;
+    RecJob rec_queued_job_;
+    SDL_Rect rec_list_rect_{};
+    std::string current_track_artist_;
+
+    std::deque<Track> play_history_;
+    std::vector<Track> history_forward_;
+    int history_nav_ = 0;
+    static constexpr size_t HISTORY_MAX = 15;
+
+    bool swap_panes_ = false;
+    SDL_Rect swap_button_rect_{};
+    SDL_Rect left_bottom_rect_{};
+    SDL_Rect file_list_rect_{};
+    SDL_Rect media_rect_{};
+    SDL_Rect media_box_rect_{};
+    int video_src_w_ = 0, video_src_h_ = 0;
+    int video_out_w_ = 350, video_out_h_ = 350;
+    std::string video_probe_path_;
+
     std::vector<Track> play_queue;
     int current_queue_index = -1;
 
@@ -733,8 +907,11 @@ public:
     SDL_Rect autoplay_button_rect{};
     SDL_Rect refresh_button_rect{};
     SDL_Rect prefs_rect{};
+    SettingsInput sui_;
     SDL_Rect album_art_rect_{};
     int sidebar_width_ = 350;
+    int sidebar_user_w_ = 0;
+    bool sidebar_drag_ = false;
     int visualizer_height_ = 200;
     int menu_height_ = 28;
     std::unordered_map<std::string, SDL_Rect> ctrl_rects;
@@ -772,6 +949,11 @@ public:
     void draw_lyrics_context_menu();
     void draw_column_menu();
     void draw_preferences();
+    void open_settings(int tab = -1);
+    void close_settings();
+    bool settings_handle_event(const SDL_Event& e);
+    void run_settings_action();
+    void apply_prefs();
     void draw_dsp_panel();
     void draw_dsp_add_menu();
     void draw_text(const std::string& text, int x, int y,
@@ -796,10 +978,17 @@ public:
     void paste_from_clipboard();
     void clear_search();
 
-    void fetch_recommendations(const std::string& video_id,
-                               const std::string& uploader,
-                               const std::string& title);
-    void start_recommendations_fetch(const std::string& video_id);
+    void fetch_recommendations(RecJob job);
+    void submit_rec_job(RecJob job);
+    void ensure_recommendations();
+    void request_more_recommendations();
+    void play_rec(int idx);
+    void on_track_started(const Track& f);
+    void push_history(const Track& f);
+    void load_history_from_logs();
+    bool start_video(const std::string& path, double offset);
+    bool file_list_hit(int mx, int my, int& idx);
+    void toggle_swap_panes();
     void toggle_recommendations();
     void toggle_autoplay();
     void select_cookies();

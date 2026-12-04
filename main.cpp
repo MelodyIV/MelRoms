@@ -236,7 +236,7 @@ void App::start_metadata_prefetch() {
         if (tr.is_youtube()) continue;
         if (tr.path.empty()) continue;
         if (tr.raw_duration > 0 && !tr.duration_str.empty() &&
-            tr.duration_str != "??:??") continue;
+            tr.duration_str != "??:??" && !tr.title.empty() && !tr.album.empty()) continue;
         paths.push_back(tr.path);
     }
 
@@ -295,6 +295,7 @@ App::App() {
 
     prefs.load_config();
     visualizer->set_fps_limit(prefs.visualizer_fps);
+    apply_prefs();
     if (!prefs.library_path.empty()) library.base_path = prefs.library_path;
     if (!prefs.yt_folder.empty()) {
         std::cerr << "[App] yt_folder pref = " << prefs.yt_folder << "\n";
@@ -336,10 +337,11 @@ App::App() {
         {"Search Lyrics",  "search_lyrics"}
     };
     menus = {
-        {"File",      [this]() { show_preferences = !show_preferences; prefs.visible = show_preferences; }},
+        {"File",      [this]() { open_settings(); }},
         {"DSP",       [this]() { show_dsp_panel = !show_dsp_panel; dsp_drag_slider = -1; }},
-        {"Library",   [this]() { toggle_search(); }},
+        {"Search",    [this]() { toggle_search(); }},
         {"Downloads", [this]() { if (playlist_dl) playlist_dl->toggle(); }},
+        {"Update",    [this]() { Updater::check(true); needs_redraw = true; }},
     };
     sidebar_sparkle = std::make_unique<ASCIISparkle>(0, 0, 350, 600);
     title_sparkle   = std::make_unique<ASCIISparkle>(400, 30, 400, 50);
@@ -396,6 +398,18 @@ void App::setup_default_dsp_chain() {
 }
 
 void App::initialize_columns() {
+    if (swap_panes_) {
+        list_columns = {
+            {"track",    "#",           30,  false},
+            {"name",     "Track Title", 190, true},
+            {"artist",   "Artist",      110, false},
+            {"album",    "Album",       110, false},
+            {"duration", "Duration",     60, true},
+            {"size",     "Size",         70, false},
+            {"path",     "Path",        300, false},
+        };
+        return;
+    }
     list_columns = {
         {"track",    "#",           40,  true},
         {"name",     "Track Title", 300, true},
@@ -411,7 +425,7 @@ void App::load_columns() {
     std::string home = get_env("USERPROFILE");
     if (home.empty()) home = get_env("HOME");
     if (home.empty()) home = ".";
-    std::string path = join_path(home, ".melroms_columns.json");
+    std::string path = join_path(home, swap_panes_ ? ".melroms_columns_swap.json" : ".melroms_columns.json");
     try {
         if (!fs::exists(path)) return;
         std::ifstream f(path);
@@ -439,7 +453,7 @@ void App::save_columns() {
     std::string home = get_env("USERPROFILE");
     if (home.empty()) home = get_env("HOME");
     if (home.empty()) home = ".";
-    std::string path = join_path(home, ".melroms_columns.json");
+    std::string path = join_path(home, swap_panes_ ? ".melroms_columns_swap.json" : ".melroms_columns.json");
     try {
         nlohmann::json j;
         j["columns"] = nlohmann::json::array();
@@ -479,135 +493,6 @@ void App::process_error_queue() {
 bool App::lyrics_have_timestamps(const std::vector<LyricsLine>& l) const {
     for (auto& x : l) if (x.has_timestamp) return true;
     return false;
-}
-
-void App::draw_preferences() {
-    if (!show_preferences) return;
-    int panel_w = std::min(520, std::max(1, win_w - 32));
-    int panel_h = std::min(680, std::max(1, win_h - 32));
-    SDL_Rect pr = { (win_w - panel_w) / 2, (win_h - panel_h) / 2, panel_w, panel_h };
-    prefs_rect = pr;
-    prefs.click_rects.clear();
-    draw_fill_rect(renderer, pr, THEME.menu_bg);
-    draw_outline_rect(renderer, pr, THEME.accent, 1);
-    int mx, my; SDL_GetMouseState(&mx, &my);
-    SDL_Rect title_bar = {pr.x, pr.y, pr.w, 48};
-    draw_fill_rect(renderer, title_bar, THEME.header_bg);
-    g_fonts.render(renderer, "PREFERENCES", pr.x + 18, pr.y + 14,
-                   THEME.accent, 17, true);
-    SDL_Rect close_rect = {pr.x + pr.w - 38, pr.y + 10, 28, 28};
-    prefs.click_rects["close"] = close_rect;
-    bool hover = mx >= close_rect.x && mx < close_rect.x + close_rect.w &&
-                 my >= close_rect.y && my < close_rect.y + close_rect.h;
-    draw_fill_rect(renderer, close_rect, hover ? THEME.accent : THEME.list_bg);
-    g_fonts.render(renderer, "X", close_rect.x + 9, close_rect.y + 7,
-                   hover ? THEME.bg : THEME.text, 12, true);
-    int y = pr.y + 58;
-    draw_text("MUSIC LIBRARY", pr.x + 18, y, THEME.sidebar_accent, true);
-    y += 20;
-
-    std::string path_lbl = "LIBRARY_PATH: " +
-        (library.base_path.empty() ? std::string("NOT_SET") : library.base_path);
-    SDL_Rect path_rect = { pr.x + 18, y, pr.w - 36, 28 };
-    prefs.click_rects["path"] = path_rect;
-    hover = (mx >= path_rect.x && mx < path_rect.x + path_rect.w &&
-             my >= path_rect.y && my < path_rect.y + path_rect.h);
-    draw_fill_rect(renderer, path_rect, THEME.list_bg);
-    if (hover) draw_outline_rect(renderer, path_rect, THEME.blurple, 1);
-    draw_text(path_lbl, path_rect.x + 8, path_rect.y + 5,
-              hover ? THEME.search_accent : THEME.text, false, path_rect.w - 10);
-    y += 36;
-
-    draw_text("DOWNLOADS", pr.x + 18, y, THEME.sidebar_accent, true);
-    y += 20;
-
-    std::string yt_lbl = "YouTube Download Folder: " +
-        (youtube.download_folder().empty() ? std::string("NOT SET")
-                                           : youtube.download_folder().string());
-    SDL_Rect yt_rect = { pr.x + 18, y, pr.w - 36, 28 };
-    prefs.click_rects["yt_folder"] = yt_rect;
-    hover = (mx >= yt_rect.x && mx < yt_rect.x + yt_rect.w &&
-             my >= yt_rect.y && my < yt_rect.y + yt_rect.h);
-    draw_fill_rect(renderer, yt_rect, THEME.list_bg);
-    if (hover) draw_outline_rect(renderer, yt_rect, THEME.blurple, 1);
-    draw_text(yt_lbl, yt_rect.x + 8, yt_rect.y + 5,
-              hover ? THEME.search_accent : THEME.text, false, yt_rect.w - 10);
-    y += 32;
-
-    std::string ck_lbl;
-    bool ck_ok = false;
-    if (prefs.cookies_path.empty()) {
-        ck_lbl = "YouTube Cookies File: NOT SET  (click to pick cookies.txt)";
-    } else if (!fs::exists(prefs.cookies_path)) {
-        ck_lbl = "YouTube Cookies File: MISSING  " + prefs.cookies_path + "  (click to fix)";
-    } else {
-        ck_lbl = "YouTube Cookies File: " + prefs.cookies_path;
-        ck_ok = true;
-    }
-    SDL_Rect ck_rect = { pr.x + 18, y, pr.w - 36, 28 };
-    prefs.cookies_btn_rect = ck_rect;
-    hover = (mx >= ck_rect.x && mx < ck_rect.x + ck_rect.w &&
-             my >= ck_rect.y && my < ck_rect.y + ck_rect.h);
-    draw_fill_rect(renderer, ck_rect, THEME.list_bg);
-    if (hover) draw_outline_rect(renderer, ck_rect, THEME.blurple, 1);
-    SDL_Color ck_col = hover ? THEME.search_accent
-                      : (ck_ok ? SDL_Color{140, 220, 140, 255} : THEME.text);
-    draw_text(ck_lbl, ck_rect.x + 8, ck_rect.y + 5, ck_col, false, ck_rect.w - 10);
-    y += 36;
-
-    draw_text("VISUALIZER", pr.x + 18, y, THEME.sidebar_accent, true);
-    y += 20;
-
-    std::string fps_lbl = "VISUALIZER FPS LIMIT: " +
-        (prefs.visualizer_fps == 0 ? std::string("UNLIMITED")
-                                   : std::to_string(prefs.visualizer_fps));
-    SDL_Rect fps_rect = { pr.x + 18, y, pr.w - 36, 28 };
-    prefs.click_rects["visualizer_fps"] = fps_rect;
-    hover = (mx >= fps_rect.x && mx < fps_rect.x + fps_rect.w &&
-             my >= fps_rect.y && my < fps_rect.y + fps_rect.h);
-    draw_fill_rect(renderer, fps_rect, THEME.list_bg);
-    if (hover) draw_outline_rect(renderer, fps_rect, THEME.blurple, 1);
-    draw_text(fps_lbl, fps_rect.x + 8, fps_rect.y + 5,
-              hover ? THEME.search_accent : THEME.text, false, fps_rect.w - 10);
-    y += 36;
-
-    draw_text("KEYBOARD SHORTCUTS", pr.x + 18, y, THEME.sidebar_accent, true);
-    y += 21;
-
-    const char* actions[][2] = {
-        {"Play / Pause",       "play_pause"},
-        {"Next Track",         "next_track"},
-        {"Previous Track",     "prev_track"},
-        {"Volume Up",          "volume_up"},
-        {"Volume Down",        "volume_down"},
-        {"Skip Forward (5s)",  "skip_forward"},
-        {"Skip Backward (5s)", "skip_backward"},
-        {"Toggle Visualizer",  "toggle_visualizer"},
-        {"Toggle Search",      "toggle_search"},
-        {"Add Timestamp",      "add_timestamp"},
-        {"Toggle Video Display","toggle_video_display"}
-    };
-    int footer_y = pr.y + pr.h - 34;
-    int row_step = std::min(25, std::max(18, (footer_y - y) / 11));
-    int row_h = row_step - 2;
-    for (auto& a : actions) {
-        SDL_Rect rr = { pr.x + 24, y, pr.w - 48, row_h };
-        std::string kn = "?";
-        auto it = prefs.keybinds.find(a[1]);
-        if (it != prefs.keybinds.end()) kn = prefs.key_name(it->second);
-        SDL_Color bg = (prefs.awaiting_action == a[1]) ? THEME.accent : THEME.list_bg;
-        SDL_Color fg = (prefs.awaiting_action == a[1]) ? THEME.bg : THEME.text;
-        draw_fill_rect(renderer, rr, bg);
-        bool h = (mx >= rr.x && mx < rr.x + rr.w && my >= rr.y && my < rr.y + rr.h);
-        if (h && prefs.awaiting_action.empty())
-            draw_outline_rect(renderer, rr, THEME.blurple, 2);
-        draw_text(std::string(a[0]) + ": " + kn, rr.x + 10, rr.y + 4, fg);
-        prefs.click_rects[a[1]] = rr;
-        y += row_step;
-    }
-    if (prefs.restart_required)
-        draw_text("Restart suggested for keybind changes",
-                  pr.x + 18, pr.y + pr.h - 24, THEME.accent_light, true);
 }
 
 void App::draw_dsp_add_menu() {
@@ -865,25 +750,51 @@ void App::update(double dt) {
     (void)dt;
     double t = now_seconds();
     process_error_queue();
+    {
+        static int last_upd = -1;
+        int cur = (int)Updater::state();
+        if (cur != last_upd || cur == (int)Updater::State::Downloading) {
+            last_upd = cur;
+            needs_redraw = true;
+        }
+        if (Updater::launch_if_ready()) { running = false; return; }
+    }
 
     if (playlist_dl) playlist_dl->update();
-    if (recommendations_worker_done_.load() && recommendations_worker_.joinable())
+    if (recommendations_worker_done_.load() && recommendations_worker_.joinable()) {
         recommendations_worker_.join();
+        rec_loading_.store(false);
+    }
     if (recommendations_pending_ready_.exchange(false)) {
-        std::string result_for;
+        bool wake = false;
         {
             std::lock_guard<std::mutex> lk(recommendations_mutex_);
-            result_for = recommendations_pending_for_;
-            if (result_for == current_video_id) {
-                recommended_videos = std::move(recommendations_pending_);
-                recommendations_loaded = recommendations_pending_loaded_;
+            if (recommendations_pending_for_ == rec_seed_key_) {
+                if (!recommendations_pending_seed_id_.empty()) rec_seed_id_ = recommendations_pending_seed_id_;
+                if (recommendations_pending_append_) {
+                    std::unordered_set<std::string> have;
+                    for (auto& t : recommended_videos) have.insert(t.id);
+                    size_t before = recommended_videos.size();
+                    for (auto& t : recommendations_pending_)
+                        if (have.insert(t.id).second) recommended_videos.push_back(t);
+                    if (recommended_videos.size() == before) rec_exhausted_ = true;
+                } else {
+                    recommended_videos = std::move(recommendations_pending_);
+                    if (recommended_videos.empty()) rec_exhausted_ = true;
+                    rec_current_idx_ = -1;
+                }
+                recommendations_loaded = true;
+                wake = rec_wait_next_;
+                rec_wait_next_ = false;
             }
             recommendations_pending_.clear();
         }
         needs_redraw = true;
-        if (result_for != current_video_id && current_track_type == "youtube" &&
-            !current_video_id.empty())
-            start_recommendations_fetch(current_video_id);
+        if (wake) play_next_track();
+    }
+    if (recommendations_worker_done_.load() && rec_job_queued_) {
+        rec_job_queued_ = false;
+        submit_rec_job(std::move(rec_queued_job_));
     }
 
     if (audio_pause_for_video_) {
@@ -1101,6 +1012,9 @@ void App::update(double dt) {
         visualizer->set_audio_level(
             playing ? dsp.output_level() : 0.0f,
             playing ? dsp.bass_level() : 0.0f);
+        visualizer->set_audio_bands(playing ? dsp.bass_level() : 0.0f,
+                                    playing ? dsp.mid_level() : 0.0f,
+                                    playing ? dsp.treble_level() : 0.0f);
         visualizer->update_auto_cycle();
     }
 }
@@ -1146,16 +1060,52 @@ void App::draw() {
     int menu_h = std::min(28, std::max(0, h));
     int body_h = std::max(0, h - menu_h);
     int sidebar_w = std::min(350, std::max(1, w / 3));
+    if (sidebar_user_w_ > 0) sidebar_w = std::clamp(sidebar_user_w_, 160, std::max(160, w / 2));
     int v_h = std::min(200, body_h / 3);
-    int art_h = std::min(350, body_h / 2);
     int list_gap = std::min(30, body_h / 10);
-    int list_h = std::max(0, body_h - v_h - list_gap);
+    v_h += list_gap;
+    int list_h = std::max(0, body_h - v_h);
     recommendations_width = show_recommendations
         ? std::min(350, std::max(0, w - sidebar_w - 250)) : 0;
+    int center_w = w - sidebar_w - recommendations_width;
+
+    // Media (art/video) height follows the source aspect ratio, capped at half the body
+    double media_ar = 1.0;
+    bool vid_now = !current_track.empty() && current_track_type == "audio" &&
+                   path_is_video(current_track) && show_video_in_art_ && video_out_w_ > 0;
+    if (vid_now) media_ar = video_out_w_ / (double)std::max(1, video_out_h_);
+    else if (!current_track.empty()) {
+        SDL_Texture* lt = nullptr;
+        if (current_track_type == "youtube") lt = current_album_art;
+        else {
+            lt = library.get_album_art(renderer, current_track);
+            if (!lt) lt = current_album_art;
+        }
+        int aw = 0, ah = 0;
+        if (lt) SDL_QueryTexture(lt, nullptr, nullptr, &aw, &ah);
+        if (aw > 0 && ah > 0) media_ar = aw / (double)ah;
+    }
+    media_ar = std::clamp(media_ar, 0.2, 5.0);
+    int max_art_h = std::max(60, std::min(380, body_h / 2));
+    int art_h = std::min(max_art_h, std::max(40, (int)(sidebar_w / media_ar)));
+
     sidebar_width_ = sidebar_w;
     visualizer_height_ = v_h;
     menu_height_ = menu_h;
-    album_art_rect_ = {0, h - art_h, sidebar_w, art_h};
+
+    SDL_Rect left_bottom = {0, h - art_h, sidebar_w, art_h};
+    SDL_Rect center = {sidebar_w, menu_h, center_w, list_h};
+    left_bottom_rect_ = left_bottom;
+    // media rect hugs the image so no letterbox bars are drawn
+    auto fit_media = [&](SDL_Rect box) {
+        double s = std::min(box.w / media_ar, (double)box.h);
+        int fh = std::max(1, (int)s), fw = std::max(1, (int)(s * media_ar));
+        return SDL_Rect{box.x + (box.w - fw) / 2, box.y + (box.h - fh) / 2, fw, fh};
+    };
+    media_box_rect_ = swap_panes_ ? center : left_bottom;
+    if (!swap_panes_) { media_rect_ = fit_media(left_bottom); file_list_rect_ = center; }
+    else              { media_rect_ = fit_media(center);      file_list_rect_ = left_bottom; }
+    album_art_rect_ = media_rect_;
     SDL_SetRenderDrawColor(renderer, THEME.bg.r, THEME.bg.g, THEME.bg.b, 255);
     SDL_RenderClear(renderer);
 
@@ -1166,16 +1116,16 @@ void App::draw() {
 
     draw_menu_bar();
     draw_artist_sidebar({0, menu_h, sidebar_w, std::max(0, body_h - art_h)});
-    draw_main_file_list({sidebar_w, menu_h, w - sidebar_w - recommendations_width,
-                         list_h});
+    draw_main_file_list(file_list_rect_);
 
     if (show_recommendations && recommendations_width > 0)
         draw_recommendations_panel({w - recommendations_width, menu_h,
                                     recommendations_width, list_h});
 
     if (visualizer_enabled && visualizer) {
-        visualizer->draw(renderer, {sidebar_w, h - v_h,
-                                    w - sidebar_w - recommendations_width, v_h});
+        SDL_Rect vr0 = {sidebar_w, h - v_h, w - sidebar_w - recommendations_width, v_h};
+        draw_fill_rect(renderer, vr0, {0,0,0,255});
+        visualizer->draw(renderer, vr0);
     } else {
         SDL_Rect vr = {sidebar_w, h - v_h, w - sidebar_w - recommendations_width, v_h};
         draw_fill_rect(renderer, vr, {0,0,0,255});
@@ -1184,19 +1134,9 @@ void App::draw() {
                   vr.x + vr.w/2 - 180, vr.y + vr.h/2 - 10, THEME.text_dim, true);
     }
 
-    if (show_search) {
-        SDL_Rect sr = {sidebar_w, menu_h, w - sidebar_w - recommendations_width, 40};
-        draw_fill_rect(renderer, sr, THEME.menu_bg);
-        draw_line_c(renderer, sidebar_w, menu_h + 39,
-                    w - recommendations_width, menu_h + 39, THEME.blurple);
-        std::string q = search_query.empty() ? "_" : search_query;
-        draw_text(" SEARCH_NODES: " + q + "_",
-                  sidebar_w + 15, menu_h + 12, THEME.search_accent, true);
-    }
-
-    SDL_Rect art_rect = album_art_rect_;
+    SDL_Rect art_rect = media_rect_;
+    draw_fill_rect(renderer, media_box_rect_, swap_panes_ ? THEME.bg : THEME.sidebar);
     draw_fill_rect(renderer, art_rect, {5,5,10,255});
-    draw_outline_rect(renderer, art_rect, THEME.border, 1);
 
     bool is_video_track = (!current_track.empty()
                            && current_track_type == "audio"
@@ -1206,8 +1146,17 @@ void App::draw() {
     if (is_video_track && show_video_in_art_ && video.is_running()) {
         SDL_Texture* vt = video.get_texture(renderer);
         if (vt) {
-            SDL_Rect dst = { art_rect.x, art_rect.y, art_rect.w, art_rect.h };
+            int vw = 0, vh = 0;
+            SDL_QueryTexture(vt, nullptr, nullptr, &vw, &vh);
+            if (vw <= 0 || vh <= 0) { vw = art_rect.w; vh = art_rect.h; }
+            double r = std::min(art_rect.w / (double)vw, art_rect.h / (double)vh);
+            int nw = (int)(vw * r), nh = (int)(vh * r);
+            SDL_Rect dst = { art_rect.x + (art_rect.w - nw) / 2,
+                             art_rect.y + (art_rect.h - nh) / 2, nw, nh };
+            SDL_SetTextureBlendMode(vt, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureAlphaMod(vt, (Uint8)(prefs.video_opacity * 255 / 100));
             SDL_RenderCopy(renderer, vt, nullptr, &dst);
+            SDL_SetTextureAlphaMod(vt, 255);
             rendered_video = true;
         }
     }
@@ -1226,33 +1175,67 @@ void App::draw() {
         if (scaled_art) {
             int aw, ah;
             SDL_QueryTexture(scaled_art, nullptr, nullptr, &aw, &ah);
-            double r = std::min(sidebar_w / (double)aw, art_h / (double)ah);
+            double r = std::min(art_rect.w / (double)aw, art_rect.h / (double)ah);
             int nw = (int)(aw * r), nh = (int)(ah * r);
-            SDL_Rect dst = {art_rect.x + (sidebar_w - nw)/2,
-                            art_rect.y + (art_h - nh)/2, nw, nh};
+            SDL_Rect dst = {art_rect.x + (art_rect.w - nw)/2,
+                            art_rect.y + (art_rect.h - nh)/2, nw, nh};
+            SDL_SetTextureBlendMode(scaled_art, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureAlphaMod(scaled_art, (Uint8)(prefs.art_opacity * 255 / 100));
             SDL_RenderCopy(renderer, scaled_art, nullptr, &dst);
+            SDL_SetTextureAlphaMod(scaled_art, 255);
         } else {
-            SDL_Rect box = {art_rect.x + 10, art_rect.y + 10, art_rect.w - 20, art_rect.h - 20};
-            draw_fill_rect(renderer, box, THEME.purple_dark);
-            draw_outline_rect(renderer, box, THEME.blurple, 2);
+            draw_fill_rect(renderer, art_rect, THEME.purple_dark);
             draw_text("NO ART", art_rect.x + art_rect.w/2 - 30,
                       art_rect.y + art_rect.h/2 - 10, THEME.text_dim, true);
         }
     }
 
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    draw_fill_rect(renderer, art_rect, {0, 0, 0, 38});
+    draw_fill_rect(renderer, art_rect, {0, 0, 0, (Uint8)(prefs.art_dim * 255 / 100)});
 
     if (show_lyrics_overlay && lyrics) {
         const auto& lyr_lines = lyrics->get_lyrics_for_display();
         if (!lyr_lines.empty()) {
             SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-            draw_fill_rect(renderer, art_rect, {0, 0, 0, 60});
+            draw_fill_rect(renderer, art_rect, {0, 0, 0, (Uint8)(lyrics->config.media_dim * 255 / 100)});
         }
     }
 
     if (lyrics && show_lyrics_overlay) {
         lyrics->draw_overlay(renderer, art_rect, current_album_art);
+    }
+
+    // swap button: bottom-right corner of the artist list
+    {
+        int mx, my; SDL_GetMouseState(&mx, &my);
+        swap_button_rect_ = {art_rect.x + art_rect.w - 30, art_rect.y + 6, 24, 24};
+        bool hov = mx >= swap_button_rect_.x && mx < swap_button_rect_.x + 24 &&
+                   my >= swap_button_rect_.y && my < swap_button_rect_.y + 24;
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        draw_fill_rect(renderer, swap_button_rect_, hov ? SDL_Color{88,101,242,235} : SDL_Color{0,0,0,150});
+        draw_outline_rect(renderer, swap_button_rect_, hov ? SDL_Color{255,255,255,255} : SDL_Color{255,255,255,90}, 1);
+        SDL_Color ic = hov ? SDL_Color{255,255,255,255} : THEME.text;
+        int bx = swap_button_rect_.x, by = swap_button_rect_.y;
+        // four corner brackets suggest "expand"
+        draw_fill_rect(renderer, {bx + 6, by + 6, 5, 2}, ic);
+        draw_fill_rect(renderer, {bx + 6, by + 6, 2, 5}, ic);
+        draw_fill_rect(renderer, {bx + 13, by + 6, 5, 2}, ic);
+        draw_fill_rect(renderer, {bx + 16, by + 6, 2, 5}, ic);
+        draw_fill_rect(renderer, {bx + 6, by + 16, 5, 2}, ic);
+        draw_fill_rect(renderer, {bx + 6, by + 13, 2, 5}, ic);
+        draw_fill_rect(renderer, {bx + 13, by + 16, 5, 2}, ic);
+        draw_fill_rect(renderer, {bx + 16, by + 13, 2, 5}, ic);
+    }
+
+    if (show_search) {
+        SDL_Rect sr = {file_list_rect_.x, file_list_rect_.y, file_list_rect_.w, 40};
+        draw_fill_rect(renderer, sr, THEME.menu_bg);
+        draw_line_c(renderer, sr.x, sr.y + 39, sr.x + sr.w, sr.y + 39, THEME.blurple);
+        std::string q = search_query.empty() ? "_" : search_query;
+        SDL_RenderSetClipRect(renderer, &sr);
+        draw_text(" Search: " + q + "_",
+                  sr.x + 15, sr.y + 12, THEME.search_accent, true);
+        SDL_RenderSetClipRect(renderer, nullptr);
     }
 
     if (show_preferences) draw_preferences();
@@ -1267,6 +1250,7 @@ void App::draw() {
     }
     if (properties.is_open()) properties.draw(renderer, w, h);
     if (playlist_dl) playlist_dl->draw(renderer, w, h);
+    Updater::draw(renderer, w, h);
 
     if (show_dsp_panel) draw_dsp_panel();
 
@@ -1277,12 +1261,15 @@ void App::draw() {
 
 void App::run() {
     running = true;
+    load_history_from_logs();
+    Updater::check(false);
     double prev = now_seconds();
     while (running) {
         double now = now_seconds();
         double dt = now - prev; prev = now;
         if (dt > 0.1) dt = 0.1;
         handle_events();
+        if (!sui_.pending.empty()) run_settings_action();
         update(dt);
 
         bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
@@ -1294,6 +1281,9 @@ void App::run() {
             if (!is_loading) needs_redraw = true;
         } else {
             if (visualizer_enabled && visualizer && focused) needs_redraw = true;
+            if (show_preferences && sui_.tab == 3) needs_redraw = true;
+            if (show_lyrics_overlay && lyrics && audio.is_playing() &&
+                !lyrics->get_lyrics_for_display().empty()) needs_redraw = true;
             if (current_track_type == "audio" && path_is_video(current_track)
                 && show_video_in_art_ && video.is_running()) needs_redraw = true;
             if (needs_redraw) {
@@ -1345,31 +1335,41 @@ void App::draw_menu_bar() {
     if (!is_muted)
         draw_rounded_rect(renderer, {vol_x, yc - 4, (int)(vol_w * volume), 8}, 4, THEME.sidebar_accent);
 
-    int br = 10, bsx = vol_x - 150;
-    const char* pic = is_paused ? ">" : "||";
+    int bsx = vol_x - 150;
     const char* keys[] = {"prev", "play", "next"};
-    const char* labs[] = {"<<", pic, ">>"};
-    int xs[] = {bsx, bsx + 40, bsx + 80};
+    int xs[] = {bsx, bsx + 42, bsx + 84};
     ctrl_rects.clear();
     for (int i = 0; i < 3; ++i) {
-        SDL_Rect r = { xs[i] - br, yc - br, br * 2, br * 2 };
+        bool big = (i == 1);
+        int half = big ? 12 : 10;
+        SDL_Rect r = { xs[i] - half - 2, yc - half - 2, half * 2 + 4, half * 2 + 4 };
         ctrl_rects[keys[i]] = r;
         bool hov = (mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h);
-        if (hov) draw_filled_circle(renderer, xs[i], yc, br + 5, THEME.glow);
-        for (int k = 0; k < br; ++k) {
-            float tt = (float)k / br;
-            SDL_Color c = {
-                (Uint8)(THEME.button_gradient_start.r + (THEME.button_gradient_end.r - THEME.button_gradient_start.r)*tt),
-                (Uint8)(THEME.button_gradient_start.g + (THEME.button_gradient_end.g - THEME.button_gradient_start.g)*tt),
-                (Uint8)(THEME.button_gradient_start.b + (THEME.button_gradient_end.b - THEME.button_gradient_start.b)*tt),
-                255
-            };
-            draw_filled_circle(renderer, xs[i], yc, br - k, c);
+        if (big) {
+            SDL_Rect pill = { xs[i] - 14, yc - 11, 28, 22 };
+            draw_panel(renderer, pill, 11, hov ? THEME.blurple : THEME.sidebar_accent,
+                       hov ? THEME.accent : THEME.blurple, false);
+        } else if (hov) {
+            draw_panel(renderer, {xs[i] - 12, yc - 11, 24, 22}, 9, THEME.sidebar,
+                       THEME.border, false);
         }
-        draw_circle_ring(renderer, xs[i], yc, br, 1, hov ? THEME.purple_dark : THEME.blurple);
-        SDL_Color lc = hov ? THEME.accent : THEME.text;
-        int lw, lh; g_fonts.measure(labs[i], 14, true, lw, lh);
-        g_fonts.render(renderer, labs[i], xs[i] - lw/2, yc - lh/2, lc, 14, true);
+        SDL_Color ic = big ? SDL_Color{255, 255, 255, 255}
+                           : (hov ? THEME.accent : THEME.text);
+        int cx = xs[i];
+        if (i == 1) {
+            if (is_paused) {
+                draw_triangle(renderer, cx - 4, yc - 6, cx - 4, yc + 6, cx + 6, yc, ic);
+            } else {
+                draw_fill_rect(renderer, {cx - 5, yc - 6, 4, 12}, ic);
+                draw_fill_rect(renderer, {cx + 1, yc - 6, 4, 12}, ic);
+            }
+        } else if (i == 0) {
+            draw_fill_rect(renderer, {cx - 6, yc - 6, 2, 12}, ic);
+            draw_triangle(renderer, cx + 5, yc - 6, cx + 5, yc + 6, cx - 4, yc, ic);
+        } else {
+            draw_fill_rect(renderer, {cx + 4, yc - 6, 2, 12}, ic);
+            draw_triangle(renderer, cx - 5, yc - 6, cx - 5, yc + 6, cx + 4, yc, ic);
+        }
     }
     ctrl_rects["vol"] = vol;
 }
@@ -1377,47 +1377,62 @@ void App::draw_menu_bar() {
 void App::draw_artist_sidebar(SDL_Rect rc) {
     draw_fill_rect(renderer, rc, THEME.sidebar);
     draw_fill_rect(renderer, {rc.x, rc.y, rc.w, 22}, THEME.header_bg);
-    draw_text("Artist / Album", rc.x + 5, rc.y + 3, THEME.sidebar_accent, true);
+    draw_fill_rect(renderer, {rc.x, rc.y + 21, rc.w, 1}, THEME.sidebar_accent);
+    draw_text("Artist / Album", rc.x + 8, rc.y + 3, THEME.sidebar_accent, true);
+    {
+        std::string cnt = std::to_string(library.artists.size());
+        int cw = 0, ch = 0;
+        g_fonts.measure(cnt, 11, false, cw, ch);
+        g_fonts.render(renderer, cnt, rc.x + rc.w - cw - 10, rc.y + 5, THEME.text_dim, 11, false);
+    }
     if (sidebar_sparkle) {
         sidebar_sparkle->x = (float)rc.x;
         sidebar_sparkle->y = (float)(rc.y + 25);
         sidebar_sparkle->width  = (float)rc.w;
         sidebar_sparkle->height = (float)(rc.h - 25);
     }
-    int row_h = 18, content_h = rc.h - 25;
+    int row_h = 20, content_h = rc.h - 25;
     max_visible_artists = content_h / row_h;
     int max_scroll = std::max(0, (int)library.artists.size() - max_visible_artists);
     artist_scroll_offset = std::clamp(artist_scroll_offset, 0, max_scroll);
 
+    int mx, my; SDL_GetMouseState(&mx, &my);
     for (int i = 0; i < max_visible_artists; ++i) {
         int idx = i + artist_scroll_offset;
         if (idx >= (int)library.artists.size()) break;
         int ry = rc.y + 25 + i * row_h;
         bool selected = (idx == selected_artist_idx);
-        SDL_Color col = selected ? THEME.accent : THEME.text;
+        SDL_Rect row = {rc.x, ry, rc.w, row_h};
+        bool hov = mx >= row.x && mx < row.x + row.w - 6 && my >= row.y && my < row.y + row.h;
+        if (idx % 2) draw_fill_rect(renderer, row, THEME.row_alt);
+        if (hov && !selected) draw_fill_rect(renderer, row, THEME.row_select);
+        if (selected) {
+            draw_fill_rect(renderer, row, THEME.row_select);
+            draw_fill_rect(renderer, {row.x, row.y, 3, row.h}, THEME.nowplaying);
+        }
+        draw_fill_rect(renderer, {rc.x + 6, ry + row_h - 1, rc.w - 12, 1}, THEME.row_line);
+        SDL_Color col = selected ? THEME.nowplaying : THEME.col_artist;
 
         auto& artist = library.artists[idx];
 
         int64_t total_size = 0;
         for (auto& t : artist.tracks) total_size += t.size;
 
-        char meta[64];
-        std::snprintf(meta, sizeof(meta), "%d  -  %s",
-                      (int)artist.tracks.size(),
-                      format_size(total_size).c_str());
-
-        int meta_w = 0, meta_h = 0;
-        g_fonts.measure(meta, 11, false, meta_w, meta_h);
-        int meta_x = rc.x + rc.w - meta_w - 10;
+        std::string count = std::to_string(artist.tracks.size());
+        std::string size_s = format_size(total_size);
+        int cw = 0, sw = 0, mh = 0;
+        g_fonts.measure(count, 11, true, cw, mh);
+        g_fonts.measure(size_s, 11, false, sw, mh);
+        int size_x = rc.x + rc.w - sw - 12;
+        int count_x = size_x - cw - 10;
 
         int name_x = rc.x + 10;
-        int name_max = meta_x - name_x - 6;
+        int name_max = count_x - name_x - 6;
         if (name_max < 40) name_max = 40;
 
-        draw_text(artist.name, name_x, ry, col, false, name_max);
-
-        SDL_Color meta_col = selected ? THEME.accent_light : THEME.text_dim;
-        g_fonts.render(renderer, meta, meta_x, ry + 1, meta_col, 11, false);
+        draw_text(artist.name, name_x, ry + 1, col, selected, name_max);
+        g_fonts.render(renderer, count, count_x, ry + 3, THEME.col_time, 11, true);
+        g_fonts.render(renderer, size_s, size_x, ry + 3, THEME.text_dim, 11, false);
     }
 
     if ((int)library.artists.size() > max_visible_artists) {
@@ -1430,9 +1445,14 @@ void App::draw_artist_sidebar(SDL_Rect rc) {
         draw_fill_rect(renderer, {rc.x + rc.w - 4, sb_y, 3, sb_h}, THEME.sidebar_accent);
     }
     if (sidebar_sparkle) sidebar_sparkle->draw(renderer);
+    // splitter handle
+    bool sh = sidebar_drag_ || std::abs(mx - (rc.x + rc.w)) <= 4;
+    draw_fill_rect(renderer, {rc.x + rc.w - 1, rc.y, 1, rc.h},
+                   sh ? THEME.nowplaying : THEME.border);
 }
 
 void App::draw_main_file_list(SDL_Rect rc) {
+    SDL_RenderSetClipRect(renderer, &rc);
     SDL_Rect ar = rc;
     if (show_search) { ar.y += 40; ar.h -= 40; }
     draw_fill_rect(renderer, ar, THEME.list_bg);
@@ -1457,15 +1477,18 @@ void App::draw_main_file_list(SDL_Rect rc) {
         int cx = col_x[i];
         int cw = list_columns[i].width;
         SDL_Color c = THEME.text_dim;
-        if (sort_column == list_columns[i].id) c = THEME.accent;
+        if (sort_column == list_columns[i].id) c = THEME.nowplaying;
         else if (header_hover && mx >= cx && mx < cx + cw) c = THEME.search_accent;
         std::string lbl = list_columns[i].label;
         if (sort_column == list_columns[i].id) lbl += sort_reverse ? " v" : " ^";
         draw_text(lbl, cx + 4, ar.y + 3, c, true, cw - 8);
         if (hover_border == (int)i || column_drag_idx == (int)i) {
-            draw_fill_rect(renderer, {cx + cw - 1, ar.y + 1, 2, 20}, THEME.accent);
+            draw_fill_rect(renderer, {cx + cw - 1, ar.y + 1, 2, 20}, THEME.nowplaying);
+        } else {
+            draw_fill_rect(renderer, {cx + cw - 1, ar.y + 4, 1, 14}, THEME.border);
         }
     }
+    draw_fill_rect(renderer, {ar.x, ar.y + 21, ar.w, 1}, THEME.sidebar_accent);
 
     auto& files = get_current_files();
     int vs = scroll_offset;
@@ -1476,7 +1499,7 @@ void App::draw_main_file_list(SDL_Rect rc) {
         if (!f.is_youtube()) {
             bool need_dur = f.raw_duration <= 0 || f.duration_str.empty() ||
                             f.duration_str == "??:??";
-            if (f.title.empty() || need_dur)
+            if (f.title.empty() || f.album.empty() || need_dur)
                 f = library.lazy_load_metadata(f);
         }
         bool active = (f.path == current_track) ||
@@ -1492,11 +1515,28 @@ void App::draw_main_file_list(SDL_Rect rc) {
             char pb[8]; std::snprintf(pb, sizeof(pb), "%02d", i + 1);
             prefix = active ? ">" : (queued ? "Q" : pb);
         }
-        draw_text(prefix, prefix_x, ry, col);
+        SDL_Rect rowr = {ar.x, ry - 2, ar.w, 18};
+        if (active) {
+            draw_fill_rect(renderer, rowr, THEME.row_select);
+            draw_fill_rect(renderer, {rowr.x, rowr.y, 3, rowr.h}, THEME.nowplaying);
+        } else if (i % 2) {
+            draw_fill_rect(renderer, rowr, THEME.row_alt);
+        }
+        draw_fill_rect(renderer, {ar.x, ry + 15, ar.w, 1}, THEME.row_line);
+        draw_text(prefix, prefix_x, ry, (active || queued) ? col : THEME.col_number);
         for (size_t c = 0; c < list_columns.size(); ++c) {
             if (!list_columns[c].visible) continue;
-            std::string val = column_value(f, list_columns[c].id);
-            draw_text(val, col_x[c] + 4, ry, col, false, list_columns[c].width - 8);
+            const std::string& id = list_columns[c].id;
+            std::string val = column_value(f, id);
+            SDL_Color vc = THEME.text;
+            if (active) vc = THEME.nowplaying;
+            else if (id == "name") vc = queued ? THEME.search_accent : THEME.col_title;
+            else if (id == "artist") vc = THEME.col_artist;
+            else if (id == "album") vc = THEME.col_album;
+            else if (id == "duration") vc = THEME.col_time;
+            else if (id == "track") vc = THEME.col_number;
+            else vc = THEME.text_dim;
+            draw_text(val, col_x[c] + 4, ry, vc, false, list_columns[c].width - 8);
         }
     }
 
@@ -1505,50 +1545,106 @@ void App::draw_main_file_list(SDL_Rect rc) {
     if (!play_queue.empty()) footer += " [Q:" + std::to_string(play_queue.size()) + "]";
     footer += "  -  right-click a column header to add/remove columns";
     draw_text(footer, ar.x + 10, ar.y + ar.h - 18, THEME.text_dim);
+    SDL_RenderSetClipRect(renderer, nullptr);
 }
 
 void App::draw_recommendations_panel(SDL_Rect rc) {
     if (!show_recommendations) return;
     draw_fill_rect(renderer, rc, THEME.sidebar);
-    draw_outline_rect(renderer, rc, THEME.border, 1);
-    draw_text("Up Next", rc.x + 5, rc.y + 3, THEME.sidebar_accent, true);
+    draw_fill_rect(renderer, {rc.x, rc.y, 1, rc.h}, THEME.border);
     int mx, my;
     SDL_GetMouseState(&mx, &my);
-    SDL_Rect auto_btn = { rc.x + 68, rc.y + 2, 68, 20 };
-    autoplay_button_rect = auto_btn;
-    bool auto_hover = (mx >= auto_btn.x && mx < auto_btn.x + auto_btn.w &&
-                       my >= auto_btn.y && my < auto_btn.y + auto_btn.h);
-    draw_fill_rect(renderer, auto_btn, auto_hover ? THEME.menu_hover : THEME.header_bg);
-    draw_outline_rect(renderer, auto_btn,
-                      autoplay ? THEME.accent_green : THEME.border, 1);
-    g_fonts.render(renderer, autoplay ? "Auto On" : "Auto Off",
-                   auto_btn.x + 5, auto_btn.y + 3,
-                   autoplay ? THEME.accent_green : THEME.text_dim, 11, false);
+    auto inr = [&](SDL_Rect r) {
+        return mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h;
+    };
+    g_fonts.render(renderer, "Up Next", rc.x + 12, rc.y + 8, THEME.accent, 14, true);
 
-    SDL_Rect refresh = {rc.x + rc.w - 25, rc.y + 2, 20, 20};
+    SDL_Rect refresh = {rc.x + rc.w - 34, rc.y + 5, 24, 22};
     refresh_button_rect = refresh;
-    bool active = !current_video_id.empty() && recommendations_loaded;
-    bool hov = (mx >= refresh.x && mx < refresh.x + refresh.w &&
-                my >= refresh.y && my < refresh.y + refresh.h) && active;
-    SDL_Color col = active ? (hov ? THEME.accent : THEME.text) : THEME.text_dim;
-    draw_fill_rect(renderer, refresh, hov ? THEME.purple_dark : THEME.sidebar);
-    g_fonts.render(renderer, "[O]", refresh.x + 2, refresh.y - 1, col, 14, true);
-    if (hov && active) draw_outline_rect(renderer, refresh, THEME.accent, 1);
+    bool rh = inr(refresh);
+    draw_panel(renderer, refresh, 8, rh ? THEME.blurple : THEME.header_bg, THEME.border, false);
+    int rcx = refresh.x + 12, rcy = refresh.y + 11;
+    draw_circle_ring(renderer, rcx, rcy, 6, 2, rh ? SDL_Color{255,255,255,255} : THEME.text);
+    draw_triangle(renderer, rcx + 2, rcy - 8, rcx + 8, rcy - 3, rcx + 1, rcy - 2,
+                  rh ? SDL_Color{255,255,255,255} : THEME.text);
 
-    int y = rc.y + 25;
-    if (!recommendations_loaded) { draw_text("Loading...", rc.x + 10, y + 2, THEME.text_dim); return; }
-    if (recommended_videos.empty()) { draw_text("No recommendations found", rc.x + 10, y + 2, THEME.text_dim); return; }
-    for (size_t i = 0; i < recommended_videos.size(); ++i) {
-        if (y > rc.y + rc.h - 20) break;
-        SDL_Rect item = {rc.x + 2, y, rc.w - 4, 20};
-        if (mx >= item.x && mx < item.x + item.w && my >= item.y && my < item.y + item.h)
-            draw_fill_rect(renderer, item, THEME.menu_hover);
-        std::string t = recommended_videos[i].title;
-        if (t.size() > 25) t = t.substr(0, 25) + "...";
-        draw_text(std::to_string(i + 1) + ". " + t, rc.x + 5, y + 2,
-                  THEME.text, false, rc.w - 10);
-        y += 22;
+    SDL_Rect auto_btn = { refresh.x - 66, rc.y + 5, 60, 22 };
+    autoplay_button_rect = auto_btn;
+    bool ah = inr(auto_btn);
+    draw_panel(renderer, auto_btn, 11, autoplay ? THEME.accent_green : THEME.header_bg,
+               ah ? THEME.accent : THEME.border, false);
+    int kx = autoplay ? auto_btn.x + auto_btn.w - 11 : auto_btn.x + 11;
+    draw_filled_circle(renderer, kx, auto_btn.y + 11, 7,
+                       autoplay ? SDL_Color{10, 20, 12, 255} : THEME.text_dim);
+    g_fonts.render(renderer, "Auto", autoplay ? auto_btn.x + 8 : auto_btn.x + 22,
+                   auto_btn.y + 4, autoplay ? SDL_Color{10, 20, 12, 255} : THEME.text_dim,
+                   11, true);
+
+    SDL_Rect list = {rc.x, rc.y + 34, rc.w, rc.h - 34};
+    rec_list_rect_ = list;
+    draw_fill_rect(renderer, {rc.x + 8, rc.y + 32, rc.w - 16, 1}, THEME.border);
+
+    const int row_h = 40;
+    int n = (int)recommended_videos.size();
+    if (n == 0) {
+        bool loading = rec_loading_.load() || rec_job_queued_ ||
+                       (!rec_exhausted_ && !rec_seed_key_.empty());
+        draw_text(loading ? "Finding songs..." : "No recommendations found",
+                  rc.x + 14, list.y + 10, THEME.text_dim);
+        if (rec_seed_key_.empty() && (current_track_artist_.empty() && current_track.empty()))
+            draw_text("Play something to get suggestions", rc.x + 14, list.y + 30, THEME.text_dim);
+        return;
     }
+    float total = (float)(n * row_h + 26);
+    float max_scroll = std::max(0.0f, total - list.h);
+    rec_scroll_ = std::clamp(rec_scroll_, 0.0f, max_scroll);
+    if (max_scroll - rec_scroll_ < row_h * 3 && !rec_exhausted_ && !rec_loading_.load())
+        request_more_recommendations();
+
+    SDL_RenderSetClipRect(renderer, &list);
+    int first = (int)(rec_scroll_ / row_h);
+    for (int i = first; i < n; ++i) {
+        int y = list.y + i * row_h - (int)rec_scroll_;
+        if (y >= list.y + list.h) break;
+        SDL_Rect item = {rc.x + 6, y + 2, rc.w - 18, row_h - 4};
+        bool cur = (i == rec_current_idx_ && playing_from_rec_);
+        bool hov = inr(item) && inr(list);
+        if (cur) draw_panel(renderer, item, 8, THEME.header_bg, THEME.accent, false);
+        else if (hov) draw_panel(renderer, item, 8, THEME.header_bg, THEME.border, false);
+        auto& v = recommended_videos[i];
+        std::string num = cur ? ">" : std::to_string(i + 1);
+        draw_text(num, item.x + 6, item.y + 11, cur ? THEME.accent : THEME.text_dim);
+        std::string title = v.title.empty() ? v.name : v.title;
+        g_fonts.render(renderer, title, item.x + 30, item.y + 3, cur ? THEME.accent : THEME.text,
+                       12, false);
+        std::string sub = v.uploader;
+        if (!v.duration_str.empty() && v.duration_str != "??:??")
+            sub += (sub.empty() ? "" : "  -  ") + v.duration_str;
+        g_fonts.render(renderer, sub, item.x + 30, item.y + 19, THEME.text_dim, 10, false);
+    }
+    int ty = list.y + n * row_h - (int)rec_scroll_ + 6;
+    if (ty < list.y + list.h) {
+        if (rec_loading_.load() || rec_job_queued_)
+            draw_text("Loading more...", rc.x + 14, ty, THEME.text_dim);
+        else if (rec_exhausted_)
+            draw_text("End of suggestions", rc.x + 14, ty, THEME.text_dim);
+    }
+    SDL_RenderSetClipRect(renderer, nullptr);
+    if (max_scroll > 0) {
+        float frac = list.h / total;
+        int bh = std::max(24, (int)(list.h * frac));
+        int by = list.y + (int)((list.h - bh) * (rec_scroll_ / max_scroll));
+        draw_rounded_rect(renderer, {rc.x + rc.w - 7, by, 4, bh}, 2, THEME.border);
+    }
+}
+
+namespace {
+void styled_menu_bg(SDL_Renderer* r, SDL_Rect m) {
+    draw_panel(r, m, 10, THEME.menu_bg, THEME.border, true);
+}
+void styled_menu_hover(SDL_Renderer* r, SDL_Rect row) {
+    draw_rounded_rect(r, row, 6, THEME.blurple);
+}
 }
 
 void App::draw_context_menu() {
@@ -1557,14 +1653,14 @@ void App::draw_context_menu() {
     int x = context_menu_pos.first, y = context_menu_pos.second;
     if (x + mw > win_w) x = win_w - mw;
     if (y + mh > win_h) y = win_h - mh;
-    draw_fill_rect(renderer, {x, y, mw, mh}, THEME.menu_bg);
-    draw_outline_rect(renderer, {x, y, mw, mh}, THEME.accent, 1);
+    styled_menu_bg(renderer, {x, y, mw, mh});
     int mx, my; SDL_GetMouseState(&mx, &my);
     for (size_t i = 0; i < context_menu_options.size(); ++i) {
         SDL_Rect opt = {x + 5, y + 5 + (int)i * 30, mw - 10, 25};
-        if (mx >= opt.x && mx < opt.x + opt.w && my >= opt.y && my < opt.y + opt.h)
-            draw_fill_rect(renderer, opt, THEME.menu_hover);
-        draw_text(context_menu_options[i].first, x + 10, y + 10 + (int)i * 30, THEME.text);
+        bool hov = mx >= opt.x && mx < opt.x + opt.w && my >= opt.y && my < opt.y + opt.h;
+        if (hov) styled_menu_hover(renderer, opt);
+        draw_text(context_menu_options[i].first, x + 14, y + 10 + (int)i * 30,
+                  hov ? SDL_Color{255, 255, 255, 255} : THEME.text);
     }
 }
 void App::draw_lyrics_context_menu() {
@@ -1573,15 +1669,15 @@ void App::draw_lyrics_context_menu() {
     int x = lyrics_context_menu_pos.first, y = lyrics_context_menu_pos.second;
     if (x + mw > win_w) x = win_w - mw;
     if (y + mh > win_h) y = win_h - mh;
-    draw_fill_rect(renderer, {x, y, mw, mh}, THEME.menu_bg);
-    draw_outline_rect(renderer, {x, y, mw, mh}, THEME.accent, 1);
+    styled_menu_bg(renderer, {x, y, mw, mh});
     int mx, my; SDL_GetMouseState(&mx, &my);
     for (size_t i = 0; i < lyrics_context_menu_options.size(); ++i) {
         SDL_Rect opt = {x + 5, y + 5 + (int)i * 30, mw - 10, 25};
-        if (mx >= opt.x && mx < opt.x + opt.w && my >= opt.y && my < opt.y + opt.h)
-            draw_fill_rect(renderer, opt, THEME.menu_hover);
+        bool hov = mx >= opt.x && mx < opt.x + opt.w && my >= opt.y && my < opt.y + opt.h;
+        if (hov) styled_menu_hover(renderer, opt);
         draw_text(lyrics_context_menu_options[i].first,
-                  x + 10, y + 10 + (int)i * 30, THEME.text);
+                  x + 14, y + 10 + (int)i * 30,
+                  hov ? SDL_Color{255, 255, 255, 255} : THEME.text);
     }
 }
 
@@ -1592,15 +1688,17 @@ void App::draw_column_menu() {
     int x = column_menu_pos.first, y = column_menu_pos.second;
     if (x + mw > win_w) x = win_w - mw;
     if (y + mh > win_h) y = win_h - mh;
-    draw_fill_rect(renderer, {x, y, mw, mh}, THEME.menu_bg);
-    draw_outline_rect(renderer, {x, y, mw, mh}, THEME.accent, 1);
+    styled_menu_bg(renderer, {x, y, mw, mh});
     int mx, my; SDL_GetMouseState(&mx, &my);
     for (size_t i = 0; i < list_columns.size(); ++i) {
         SDL_Rect row = {x + 4, y + 6 + (int)i * 26, mw - 8, 22};
-        if (mx >= row.x && mx < row.x + row.w && my >= row.y && my < row.y + row.h)
-            draw_fill_rect(renderer, row, THEME.menu_hover);
-        std::string mark = list_columns[i].visible ? "[X] " : "[  ] ";
-        draw_text(mark + list_columns[i].label, row.x + 6, row.y + 4, THEME.text);
+        bool hov = mx >= row.x && mx < row.x + row.w && my >= row.y && my < row.y + row.h;
+        if (hov) styled_menu_hover(renderer, row);
+        SDL_Rect box = {row.x + 6, row.y + 5, 12, 12};
+        draw_panel(renderer, box, 3, list_columns[i].visible ? THEME.accent : THEME.menu_bg,
+                   THEME.border, false);
+        draw_text(list_columns[i].label, row.x + 26, row.y + 4,
+                  hov ? SDL_Color{255, 255, 255, 255} : THEME.text);
     }
 }
 
@@ -1751,9 +1849,6 @@ void App::play_file(Track f, int index, bool fetch_recs) {
         current_track_index = index;
         youtube.track_ended.store(false);
         update_discord_for_youtube(current_track_title, current_track_uploader);
-        if (fetch_recs && autoplay && !f.id.empty()) {
-            start_recommendations_fetch(f.id);
-        }
         current_album_art = nullptr;
         if (!f.id.empty()) {
             auto it = youtube_thumb_cache.find(f.id);
@@ -1763,6 +1858,7 @@ void App::play_file(Track f, int index, bool fetch_recs) {
                 fetch_youtube_thumb_async(f.id, f.thumbnail);
             }
         }
+        on_track_started(f);
         needs_redraw = true;
         return;
     }
@@ -1837,10 +1933,7 @@ void App::play_file(Track f, int index, bool fetch_recs) {
                 audio_pause_started_ = now_seconds();
             }
 
-            video_started = video.start(ffmpeg, path, 350, 350, 30, 0.0,
-                        [this]() -> double {
-                            return audio.is_playing() ? audio.get_position() : -1.0;
-                        });
+            video_started = start_video(path, 0.0);
 
             if (video_started && !audio_ready) video.begin_streaming();
             if (audio_ready && !video_started) {
@@ -1866,6 +1959,7 @@ void App::play_file(Track f, int index, bool fetch_recs) {
         if (lyrics) lyrics->load_current_lyrics();
         current_album_art = nullptr;
         update_discord(&f, -1);
+        on_track_started(f);
         if (show_search || !search_results_cache.empty()) {
             show_search = false;
             search_query.clear();
@@ -1895,10 +1989,13 @@ void App::play_file(Track f, int index, bool fetch_recs) {
 }
 
 void App::play_next_track() {
-    if (autoplay && current_track_type == "youtube" && !recommended_videos.empty()) {
-        Track rec = recommended_videos.front();
-        recommended_videos.erase(recommended_videos.begin());
-        play_file(rec, -1, false);
+    if (rec_wait_next_) return;
+    if (!history_forward_.empty()) {
+        Track t = history_forward_.back();
+        history_forward_.pop_back();
+        history_nav_ = 2;
+        play_file(t, -1, false);
+        history_nav_ = 0;
         return;
     }
     if (!play_queue.empty() && current_queue_index < (int)play_queue.size() - 1) {
@@ -1910,6 +2007,20 @@ void App::play_next_track() {
         play_queue.clear();
         current_queue_index = -1;
     }
+    if (autoplay) {
+        ensure_recommendations();
+        int next = rec_current_idx_ + 1;
+        if (next < (int)recommended_videos.size()) {
+            play_rec(next);
+            return;
+        }
+        if (!rec_exhausted_ && !rec_seed_key_.empty()) {
+            rec_wait_next_ = true;
+            request_more_recommendations();
+            if (!rec_loading_.load() && !rec_job_queued_) rec_wait_next_ = false;
+            else return;
+        }
+    }
     auto& files = get_current_files();
     if (files.empty()) return;
     int here = -1;
@@ -1920,6 +2031,17 @@ void App::play_next_track() {
     play_file(files[next], next, false);
 }
 void App::play_previous_track() {
+    if (play_history_.size() >= 2) {
+        Track cur = play_history_.back();
+        play_history_.pop_back();
+        history_forward_.push_back(cur);
+        if (history_forward_.size() > HISTORY_MAX) history_forward_.erase(history_forward_.begin());
+        Track target = play_history_.back();
+        history_nav_ = 1;
+        play_file(target, -1, false);
+        history_nav_ = 0;
+        return;
+    }
     auto& files = get_current_files();
     if (files.empty()) return;
     int here = -1;
@@ -1930,6 +2052,131 @@ void App::play_previous_track() {
              ? (here - 1 + files.size()) % files.size()
              : (int)files.size() - 1;
     play_file(files[prev], prev, false);
+}
+
+namespace {
+std::string hist_clean(std::string s) {
+    for (char& c : s) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+    return s;
+}
+std::string hist_key(const Track& t) { return t.is_youtube() ? t.url : t.path; }
+}
+
+void App::push_history(const Track& f) {
+    if (!play_history_.empty() && hist_key(play_history_.back()) == hist_key(f)) return;
+    play_history_.push_back(f);
+    while (play_history_.size() > HISTORY_MAX) play_history_.pop_front();
+}
+
+void App::on_track_started(const Track& f) {
+    current_track_artist_ = f.is_youtube()
+        ? f.uploader
+        : resolve_artist(f.artist, "", f.path, false);
+    if (!playing_from_rec_) rec_current_idx_ = -1;
+
+    if (history_nav_ == 0) {
+        history_forward_.clear();
+        push_history(f);
+        std::cerr << "[HIST]\t" << (f.is_youtube() ? "yt" : "file") << '\t'
+                  << hist_clean(hist_key(f)) << '\t' << hist_clean(f.id) << '\t'
+                  << hist_clean(f.title.empty() ? f.name : f.title) << '\t'
+                  << hist_clean(f.is_youtube() ? f.uploader : current_track_artist_) << '\t'
+                  << hist_clean(f.album) << '\t' << (int64_t)f.raw_duration << '\t'
+                  << hist_clean(f.uploader) << '\t' << hist_clean(f.thumbnail)
+                  << std::endl;
+    } else if (history_nav_ == 2) {
+        push_history(f);
+    }
+
+    if (!playing_from_rec_ && (show_recommendations || autoplay)) ensure_recommendations();
+}
+
+void App::load_history_from_logs() {
+    std::vector<std::pair<fs::file_time_type, fs::path>> logs;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(fs::u8path(player_exe_dir()), ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        std::string n = e.path().filename().string();
+        if (n.size() > 8 && n.compare(n.size() - 8, 8, ".txt.log") == 0)
+            logs.emplace_back(e.last_write_time(ec), e.path());
+    }
+    std::sort(logs.begin(), logs.end(),
+              [](auto& a, auto& b) { return a.first > b.first; });
+    std::vector<Track> found;
+    for (size_t li = 0; li < logs.size() && li < 20 && found.size() < HISTORY_MAX; ++li) {
+        std::ifstream in(logs[li].second);
+        std::vector<Track> file_tracks;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.compare(0, 7, "[HIST]\t") != 0) continue;
+            std::vector<std::string> p;
+            std::stringstream ss(line.substr(7));
+            std::string cell;
+            while (std::getline(ss, cell, '\t')) p.push_back(cell);
+            if (p.size() < 5 || p[1].empty()) continue;
+            Track t;
+            bool yt = (p[0] == "yt");
+            if (yt) { t.source = "youtube"; t.url = p[1]; }
+            else {
+                std::error_code ec2;
+                if (!fs::exists(fs::u8path(p[1].substr(0, p[1].find("::"))), ec2)) continue;
+                t.path = p[1];
+                t.name = fs::u8path(p[1]).filename().string();
+            }
+            t.id = p[2]; t.title = p[3]; t.artist = p[4];
+            if (p.size() > 5) t.album = p[5];
+            if (p.size() > 6) { try { t.raw_duration = std::stod(p[6]); } catch (...) {} }
+            if (p.size() > 7) t.uploader = p[7];
+            if (p.size() > 8) t.thumbnail = p[8];
+            if (yt) t.name = t.title;
+            file_tracks.push_back(std::move(t));
+        }
+        found.insert(found.begin(), file_tracks.begin(), file_tracks.end());
+        if (found.size() > HISTORY_MAX * 4) found.erase(found.begin(), found.end() - HISTORY_MAX);
+    }
+    // chronological order: older logs first
+    play_history_.clear();
+    for (auto& t : found) push_history(t);
+}
+
+namespace { inline bool point_in(const SDL_Rect& r, int x, int y) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; } }
+
+bool App::file_list_hit(int mx, int my, int& idx) {
+    SDL_Rect r = file_list_rect_;
+    int top = r.y + (show_search ? 40 : 0) + 25;
+    int bottom = r.y + r.h - 22;
+    if (r.w <= 0 || mx < r.x || mx >= r.x + r.w || my < top || my >= bottom) return false;
+    idx = (my - top) / 18 + scroll_offset;
+    return true;
+}
+
+void App::toggle_swap_panes() {
+    save_columns();
+    swap_panes_ = !swap_panes_;
+    initialize_columns();
+    load_columns();
+    needs_redraw = true;
+}
+
+bool App::start_video(const std::string& path, double offset) {
+    if (video_probe_path_ != path) {
+        video_probe_path_ = path;
+        if (!Metadata::video_size(path, video_src_w_, video_src_h_))
+            video_src_w_ = video_src_h_ = 0;
+    }
+    int ow = 350, oh = 350;
+    if (video_src_w_ > 0 && video_src_h_ > 0) {
+        double ar = video_src_w_ / (double)video_src_h_;
+        if (ar >= 1.0) { ow = std::min(video_src_w_, 854); oh = (int)(ow / ar); }
+        else           { oh = std::min(video_src_h_, 720); ow = (int)(oh * ar); }
+    }
+    ow = std::max(2, ow & ~1); oh = std::max(2, oh & ~1);
+    video_out_w_ = ow; video_out_h_ = oh;
+    return video.start(find_ffmpeg_path(), path, ow, oh, 30, offset,
+                       [this]() -> double {
+                           return audio.is_playing() ? audio.get_position() : -1.0;
+                       });
 }
 void App::stop_playback() {
     youtube.stop();
@@ -2025,12 +2272,8 @@ void App::set_track_position(double seconds) {
             update_discord(fp, seconds);
 
             if (is_vid) {
-                std::string ffmpeg = find_ffmpeg_path();
                 video.stop();
-                video.start(ffmpeg, path, 350, 350, 30, seconds,
-                            [this]() -> double {
-                                return audio.is_playing() ? audio.get_position() : -1.0;
-                            });
+                start_video(path, seconds);
                 video.begin_streaming();
             }
         }
@@ -2233,62 +2476,130 @@ void App::clear_search() {
     needs_redraw = true;
 }
 
-void App::fetch_recommendations(const std::string& video_id,
-                                const std::string& uploader,
-                                const std::string& title) {
+void App::fetch_recommendations(RecJob job) {
+    std::unordered_set<std::string> known(job.known_ids.begin(), job.known_ids.end());
     std::vector<Track> recs;
-    if (!video_id.empty()) {
-        std::string mix = "https://www.youtube.com/watch?v=" + video_id + "&list=RD" + video_id;
-        auto r = search_youtube(mix, 20);
-        for (auto& t : r) if (t.id != video_id) recs.push_back(t);
+    std::string seed = job.seed_id;
+    int want = job.known + 25;
+    auto take = [&](const std::vector<Track>& src) {
+        for (auto& t : src) {
+            if (t.id.empty() || t.id == seed || known.count(t.id)) continue;
+            if (t.raw_duration > 1500) continue;
+            known.insert(t.id);
+            recs.push_back(t);
+        }
+    };
+    if (seed.empty() && !job.artist.empty())
+        seed = [&]() {
+            auto r = search_youtube(job.artist + " " + job.title, 1);
+            return r.empty() ? std::string() : r[0].id;
+        }();
+    if (!seed.empty())
+        take(search_youtube("https://www.youtube.com/watch?v=" + seed +
+                            "&list=RD" + seed, want));
+    if (recs.empty() && (!job.artist.empty() || !job.title.empty())) {
+        std::string q = job.artist.empty() ? job.title + " music"
+                                           : job.artist + " songs";
+        take(search_youtube(q, want));
     }
-    if (recs.empty() && (!uploader.empty() || !title.empty())) {
-        std::string q = (uploader.empty() ? "" : uploader + " ") + title + " music";
-        auto r = search_youtube(q, 20);
-        for (auto& t : r) if (t.id != video_id) recs.push_back(t);
-    }
-    if (recs.size() > 20) recs.resize(20);
     {
         std::lock_guard<std::mutex> lk(recommendations_mutex_);
-        recommendations_pending_for_ = video_id;
+        recommendations_pending_for_ = job.key;
+        recommendations_pending_seed_id_ = seed;
+        recommendations_pending_append_ = job.append;
         recommendations_pending_ = std::move(recs);
         recommendations_pending_loaded_ = true;
     }
     recommendations_pending_ready_.store(true);
 }
 
-void App::start_recommendations_fetch(const std::string& video_id) {
+void App::submit_rec_job(RecJob job) {
     if (recommendations_worker_.joinable()) {
-        if (!recommendations_worker_done_.load()) return;
+        if (!recommendations_worker_done_.load()) {
+            if (job.append && rec_job_queued_ && !rec_queued_job_.append) return;
+            rec_queued_job_ = std::move(job);
+            rec_job_queued_ = true;
+            return;
+        }
         recommendations_worker_.join();
     }
-    recommendations_loaded = false;
-    recommendations_pending_ready_.store(false);
+    rec_loading_.store(true);
     recommendations_worker_done_.store(false);
-    std::string uploader = current_track_uploader;
-    std::string title = current_track_title;
-    recommendations_worker_ = std::thread([this, video_id, uploader, title]() {
-        fetch_recommendations(video_id, uploader, title);
+    recommendations_worker_ = std::thread([this, job = std::move(job)]() mutable {
+        fetch_recommendations(std::move(job));
         recommendations_worker_done_.store(true);
     });
+}
+
+void App::ensure_recommendations() {
+    if (current_track.empty()) return;
+    RecJob job;
+    if (current_track_type == "youtube") {
+        if (current_video_id.empty()) return;
+        job.key = "yt:" + current_video_id;
+        job.seed_id = current_video_id;
+        job.artist = current_track_uploader;
+        job.title = current_track_title;
+    } else {
+        if (current_track_artist_.empty()) return;
+        job.key = "artist:" + to_lower(current_track_artist_);
+        job.artist = current_track_artist_;
+        job.title = current_track_title;
+    }
+    if (job.key == rec_seed_key_) return;
+    rec_seed_key_ = job.key;
+    rec_seed_id_ = job.seed_id;
+    recommended_videos.clear();
+    recommendations_loaded = false;
+    rec_current_idx_ = -1;
+    rec_scroll_ = 0;
+    rec_exhausted_ = false;
+    needs_redraw = true;
+    submit_rec_job(std::move(job));
+}
+
+void App::request_more_recommendations() {
+    if (!recommendations_loaded || rec_exhausted_ || rec_seed_key_.empty()) return;
+    if (rec_loading_.load() || rec_job_queued_) return;
+    RecJob job;
+    job.key = rec_seed_key_;
+    job.seed_id = rec_seed_id_;
+    job.append = true;
+    job.known = (int)recommended_videos.size();
+    for (auto& t : recommended_videos) job.known_ids.push_back(t.id);
+    if (rec_seed_key_.rfind("yt:", 0) == 0) {
+        job.artist = current_track_uploader;
+        job.title = current_track_title;
+    } else {
+        job.artist = current_track_artist_;
+        job.title = current_track_title;
+    }
+    submit_rec_job(std::move(job));
+}
+
+void App::play_rec(int idx) {
+    if (idx < 0 || idx >= (int)recommended_videos.size()) return;
+    rec_current_idx_ = idx;
+    playing_from_rec_ = true;
+    Track t = recommended_videos[idx];
+    play_file(t, -1, false);
+    playing_from_rec_ = false;
+    if (idx >= (int)recommended_videos.size() - 4) request_more_recommendations();
+    needs_redraw = true;
 }
 
 void App::toggle_recommendations() {
     show_recommendations = !show_recommendations;
     recommendations_width = show_recommendations ? 350 : 0;
     if (!show_recommendations) autoplay_button_rect = {};
-    else if (!current_video_id.empty() &&
-             (!recommendations_loaded || recommended_videos.empty()))
-        start_recommendations_fetch(current_video_id);
+    else ensure_recommendations();
     needs_redraw = true;
 }
 
 void App::toggle_autoplay() {
     autoplay = !autoplay;
-    if (autoplay && current_track_type == "youtube" && !current_video_id.empty() &&
-        (!recommendations_loaded || recommended_videos.empty())) {
-        start_recommendations_fetch(current_video_id);
-    }
+    if (autoplay) ensure_recommendations();
+    needs_redraw = true;
 }
 
 void App::select_cookies() {
@@ -2373,7 +2684,7 @@ bool App::find_and_scroll_to_track(const std::string& path) {
     auto& files = get_current_files();
     for (size_t i = 0; i < files.size(); ++i)
         if (files[i].path == path || files[i].url == path) {
-            int vr = (win_h - visualizer_height_ - menu_height_ - 30 - 47) / 18;
+            int vr = std::max(1, (file_list_rect_.h - 30 - 47) / 18);
             scroll_offset = std::max(0, (int)i - vr / 2);
             needs_redraw = true;
             return true;
@@ -2405,24 +2716,14 @@ void App::handle_events() {
             }
             continue;
         }
+        if (Updater::handle_event(e)) { needs_redraw = true; continue; }
+        if (settings_handle_event(e)) continue;
         if (playlist_dl && playlist_dl->handle_event(e, win_w, win_h)) continue;
         if (lyrics && lyrics->handle_event(e, win_w, win_h)) {
             needs_redraw = true;
             continue;
         }
         if (properties.is_open() && properties.handle_event(e, win_w, win_h)) continue;
-
-        if (show_preferences && !prefs.awaiting_action.empty() && e.type == SDL_KEYDOWN) {
-            int k = e.key.keysym.sym;
-            int mods = e.key.keysym.mod & (KMOD_CTRL | KMOD_SHIFT | KMOD_ALT);
-            prefs.keybinds[prefs.awaiting_action] = { k, mods, true };
-            prefs.save_config();
-            prefs.awaiting_action.clear();
-            prefs.restart_required = true;
-            if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
-            needs_redraw = true;
-            continue;
-        }
 
         if (e.type == SDL_TEXTINPUT && show_search) { handle_search_input(e); continue; }
 
@@ -2505,6 +2806,15 @@ void App::handle_events() {
                     needs_redraw = true;
                     continue;
                 }
+                if (prefs.matches("add_word_timestamp", k, mod)) {
+                    if (lyrics) {
+                        if (!lyrics->running()) lyrics->toggle();
+                        lyrics->add_word_timestamp();
+                    }
+                    if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
+                    needs_redraw = true;
+                    continue;
+                }
                 if (prefs.matches("add_timestamp", k, mod)) {
                     if (lyrics) {
                         if (!lyrics->running()) lyrics->toggle();
@@ -2536,11 +2846,7 @@ void App::handle_events() {
                     else { show_dsp_panel = false; dsp_drag_slider = -1; }
                 }
                 else if (show_column_menu) { show_column_menu = false; }
-                else if (show_preferences) {
-                    show_preferences = false;
-                    prefs.visible = false;
-                    prefs.awaiting_action.clear();
-                } else if (show_context_menu) show_context_menu = false;
+                else if (show_context_menu) show_context_menu = false;
                 else if (show_lyrics_context_menu) show_lyrics_context_menu = false;
                 if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
                 needs_redraw = true;
@@ -2588,7 +2894,11 @@ void App::handle_events() {
                 }
                 continue;
             }
-            if (column_drag_idx >= 0 && column_drag_idx < (int)list_columns.size()) {
+            if (sidebar_drag_) {
+                sidebar_user_w_ = e.motion.x;
+                needs_redraw = true;
+            }
+            else if (column_drag_idx >= 0 && column_drag_idx < (int)list_columns.size()) {
                 int dx = e.motion.x - column_drag_start_mx;
                 int nw = std::clamp(column_drag_start_w + dx, 40, 900);
                 list_columns[column_drag_idx].width = nw;
@@ -2602,6 +2912,7 @@ void App::handle_events() {
         }
         if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1) {
             seek_dragging = false;
+            sidebar_drag_ = false;
             if (column_drag_idx >= 0) {
                 column_drag_idx = -1;
                 save_columns();
@@ -2628,13 +2939,14 @@ void App::handle_events() {
                 continue;
             }
             int mx, my; SDL_GetMouseState(&mx, &my);
-            SDL_Rect art_rect = album_art_rect_;
-            if (lyrics) {
-                art_rect.x = std::clamp(art_rect.x + lyrics->config.x, 0, std::max(0, win_w - 1));
-                art_rect.y = std::clamp(art_rect.y + lyrics->config.y, 0, std::max(0, win_h - 1));
-                art_rect.w = std::clamp(lyrics->config.width, 1, std::max(1, win_w - art_rect.x));
-                art_rect.h = std::clamp(lyrics->config.height, 1, std::max(1, win_h - art_rect.y));
+            if (show_recommendations && rec_list_rect_.w > 0 &&
+                mx >= rec_list_rect_.x && mx < rec_list_rect_.x + rec_list_rect_.w &&
+                my >= rec_list_rect_.y && my < rec_list_rect_.y + rec_list_rect_.h) {
+                rec_scroll_ = std::max(0.0f, rec_scroll_ - e.wheel.y * 60.0f);
+                needs_redraw = true;
+                continue;
             }
+            SDL_Rect art_rect = media_rect_.w > 0 ? media_rect_ : album_art_rect_;
             if (mx >= art_rect.x && mx < art_rect.x + art_rect.w &&
                 my >= art_rect.y && my < art_rect.y + art_rect.h &&
                 lyrics && (!lyrics->has_timestamps() || !lyrics->config.auto_scroll)) {
@@ -2642,7 +2954,7 @@ void App::handle_events() {
                 needs_redraw = true;
                 continue;
             }
-            if (mx < album_art_rect_.w && my > 28 && my < album_art_rect_.y) {
+            if (mx < sidebar_width_ && my > 28 && my < left_bottom_rect_.y) {
                 int ms = std::max(0, (int)library.artists.size() - max_visible_artists);
                 artist_scroll_offset = std::clamp(artist_scroll_offset - e.wheel.y * 3, 0, ms);
             } else {
@@ -3024,67 +3336,6 @@ void App::handle_events() {
                 }
             }
 
-            if (show_preferences) {
-                if (mx >= prefs_rect.x && mx < prefs_rect.x + prefs_rect.w &&
-                    my >= prefs_rect.y && my < prefs_rect.y + prefs_rect.h) {
-                    if (mx >= prefs.cookies_btn_rect.x &&
-                        mx < prefs.cookies_btn_rect.x + prefs.cookies_btn_rect.w &&
-                        my >= prefs.cookies_btn_rect.y &&
-                        my < prefs.cookies_btn_rect.y + prefs.cookies_btn_rect.h) {
-                        select_cookies();
-                    } else {
-                        for (auto& [act, rect] : prefs.click_rects) {
-                            if (mx >= rect.x && mx < rect.x + rect.w &&
-                                my >= rect.y && my < rect.y + rect.h) {
-                                if (act == "close") {
-                                    show_preferences = false;
-                                    prefs.visible = false;
-                                    prefs.awaiting_action.clear();
-                                } else if (act == "visualizer_fps") {
-                                    static constexpr int fps_options[] = {30, 60, 90, 120, 180, 0};
-                                    auto it = std::find(std::begin(fps_options), std::end(fps_options),
-                                                        prefs.visualizer_fps);
-                                    size_t index = it == std::end(fps_options)
-                                                 ? 0 : (size_t)(it - std::begin(fps_options));
-                                    prefs.visualizer_fps = fps_options[(index + 1) % std::size(fps_options)];
-                                    visualizer->set_fps_limit(prefs.visualizer_fps);
-                                    prefs.save_config();
-                                } else if (act == "path") {
-                                    if (library.select_and_update_path(window)) {
-                                        prefs.library_path = library.base_path;
-                                        prefs.save_config();
-                                        show_preferences = false;
-                                        invalidate_current_files();
-                                        start_metadata_prefetch();
-                                    }
-                                } else if (act == "yt_folder") {
-                                    std::string folder = FileDialog::pick_folder("Select YouTube Download Folder");
-                                    if (!folder.empty()) {
-                                        youtube.set_download_folder(folder);
-                                        prefs.yt_folder = folder;
-                                        prefs.save_config();
-                                        library.exclude_root_ = fs::path(folder);
-                                        library.prune_excluded();
-                                        invalidate_current_files();
-                                    }
-                                } else if (prefs.awaiting_action.empty()) {
-                                    prefs.awaiting_action = act;
-                                }
-                                if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
-                                needs_redraw = true;
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    show_preferences = false;
-                    prefs.visible = false;
-                    prefs.awaiting_action.clear();
-                    needs_redraw = true;
-                }
-                continue;
-            }
-
             if (recommendations_button_rect.w > 0 &&
                 mx >= recommendations_button_rect.x &&
                 mx < recommendations_button_rect.x + recommendations_button_rect.w &&
@@ -3107,11 +3358,11 @@ void App::handle_events() {
                 mx >= refresh_button_rect.x &&
                 mx < refresh_button_rect.x + refresh_button_rect.w &&
                 my >= refresh_button_rect.y &&
-                my < refresh_button_rect.y + refresh_button_rect.h &&
-                !current_video_id.empty()) {
-                recommendations_loaded = false;
-                std::string vid = current_video_id;
-                start_recommendations_fetch(vid);
+                my < refresh_button_rect.y + refresh_button_rect.h) {
+                rec_seed_key_.clear();
+                recommended_videos.clear();
+                rec_exhausted_ = false;
+                ensure_recommendations();
                 if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
                 continue;
             }
@@ -3128,8 +3379,8 @@ void App::handle_events() {
             }
 
             if (e.button.button == 3) {
-                int header_y = show_search ? 68 : 28;
-                if (mx > sidebar_width_ && mx < w - recommendations_width &&
+                int header_y = file_list_rect_.y + (show_search ? 40 : 0);
+                if (mx >= file_list_rect_.x && mx < file_list_rect_.x + file_list_rect_.w &&
                     my >= header_y && my < header_y + 22) {
                     show_column_menu = true;
                     column_menu_pos = {mx, my};
@@ -3138,8 +3389,7 @@ void App::handle_events() {
                     continue;
                 }
                 if (show_search) {
-                    SDL_Rect sr = {sidebar_width_, menu_height_,
-                                   w - sidebar_width_ - recommendations_width, 40};
+                    SDL_Rect sr = {file_list_rect_.x, file_list_rect_.y, file_list_rect_.w, 40};
                     if (mx >= sr.x && mx < sr.x + sr.w &&
                         my >= sr.y && my < sr.y + sr.h) {
                         paste_from_clipboard();
@@ -3151,16 +3401,11 @@ void App::handle_events() {
                                    recommendations_width,
                                    h - menu_height_ - visualizer_height_};
                     if (mx >= rp.x && mx < rp.x + rp.w &&
-                        my >= rp.y && my < rp.y + rp.h && recommendations_loaded) {
-                        int idx = (my - rp.y - 25) / 22;
-                        if (idx >= 0 && idx < (int)recommended_videos.size()) {
-                            play_file(recommended_videos[idx], -1, false);
-                            if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
-                        }
+                        my >= rp.y && my < rp.y + rp.h) {
                         continue;
                     }
                 }
-                SDL_Rect ar2 = album_art_rect_;
+                SDL_Rect ar2 = media_rect_;
                 if (mx >= ar2.x && mx < ar2.x + ar2.w && my >= ar2.y && my < ar2.y + ar2.h) {
                     show_lyrics_context_menu = true;
                     lyrics_context_menu_pos = {mx, my};
@@ -3168,10 +3413,9 @@ void App::handle_events() {
                     continue;
                 }
                 auto& files = get_current_files();
-                int ys = show_search ? 93 : 53;
-                if (mx > sidebar_width_ && mx < w - recommendations_width &&
-                    my > ys && my < h - visualizer_height_ - 30) {
-                    int idx = ((my - ys) / 18) + scroll_offset;
+                int ridx = -1;
+                if (file_list_hit(mx, my, ridx)) {
+                    int idx = ridx;
                     if (idx >= 0 && idx < (int)files.size()) {
                         context_menu_track = files[idx];
                         context_menu_pos = {mx, my};
@@ -3200,6 +3444,24 @@ void App::handle_events() {
             }
 
             if (e.button.button == 1) {
+                if (swap_button_rect_.w > 0 && !show_context_menu && !show_lyrics_context_menu &&
+                    !show_dsp_panel && point_in(swap_button_rect_, mx, my)) {
+                    toggle_swap_panes();
+                    if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
+                    continue;
+                }
+                if (show_recommendations && !show_lyrics_context_menu && !show_context_menu &&
+                    rec_list_rect_.w > 0 &&
+                    mx >= rec_list_rect_.x && mx < rec_list_rect_.x + rec_list_rect_.w &&
+                    my >= rec_list_rect_.y && my < rec_list_rect_.y + rec_list_rect_.h) {
+                    int idx = (int)((my - rec_list_rect_.y + rec_scroll_) / 40);
+                    if (idx >= 0 && idx < (int)recommended_videos.size()) {
+                        play_rec(idx);
+                        if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
+                    }
+                    needs_redraw = true;
+                    continue;
+                }
                 if (show_lyrics_context_menu) {
                     int mw = 200, mh = (int)lyrics_context_menu_options.size() * 30 + 10;
                     int cx = lyrics_context_menu_pos.first, cy = lyrics_context_menu_pos.second;
@@ -3271,10 +3533,16 @@ void App::handle_events() {
                     }
                 }
 
-                int header_y = show_search ? 68 : menu_height_;
-                if (mx > sidebar_width_ && mx < w - recommendations_width &&
+                if (std::abs(mx - sidebar_width_) <= 4 && my > menu_height_ &&
+                    my < h - visualizer_height_) {
+                    sidebar_drag_ = true;
+                    sidebar_user_w_ = sidebar_width_;
+                    continue;
+                }
+                int header_y = file_list_rect_.y + (show_search ? 40 : 0);
+                if (mx >= file_list_rect_.x && mx < file_list_rect_.x + file_list_rect_.w &&
                     my >= header_y && my < header_y + 22) {
-                    const int start_x = sidebar_width_ + 40;
+                    const int start_x = file_list_rect_.x + 40;
                     auto col_x = compute_col_x(list_columns, start_x);
                     int border_idx = -1;
                     for (size_t i = 0; i < list_columns.size(); ++i) {
@@ -3333,16 +3601,14 @@ void App::handle_events() {
                          mx < ctrl_rects["prev"].x + ctrl_rects["prev"].w &&
                          my >= ctrl_rects["prev"].y &&
                          my < ctrl_rects["prev"].y + ctrl_rects["prev"].h) {
-                    skip_seconds(-5);
-                    consumed = true;
+                    play_previous_track();                    consumed = true;
                 }
                 else if (ctrl_rects.count("next") &&
                          mx >= ctrl_rects["next"].x &&
                          mx < ctrl_rects["next"].x + ctrl_rects["next"].w &&
                          my >= ctrl_rects["next"].y &&
                          my < ctrl_rects["next"].y + ctrl_rects["next"].h) {
-                    skip_seconds(5);
-                    consumed = true;
+                    play_next_track();
                 }
                 else if (ctrl_rects.count("vol") &&
                          mx >= ctrl_rects["vol"].x &&
@@ -3386,8 +3652,9 @@ void App::handle_events() {
                     }
                     continue;
                 }
-                if (mx < sidebar_width_ && my > menu_height_ && my < album_art_rect_.y) {
-                    int idx = ((my - 53) / 18) + artist_scroll_offset;
+                if (mx < sidebar_width_ && my > menu_height_ && my < left_bottom_rect_.y &&
+                    !point_in(swap_button_rect_, mx, my)) {
+                    int idx = ((my - menu_height_ - 25) / 20) + artist_scroll_offset;
                     if (idx >= 0 && idx < (int)library.artists.size()) {
                         selected_artist_idx = idx;
                         scroll_offset = 0;
@@ -3398,12 +3665,9 @@ void App::handle_events() {
                         needs_redraw = true;
                     }
                 }
-                else if (mx > sidebar_width_ && mx < w - recommendations_width &&
-                         (show_search ? 68 : menu_height_) < my &&
-                         my < h - visualizer_height_ - 30) {
+                else if (int hidx = -1; file_list_hit(mx, my, hidx)) {
                     auto& files = get_current_files();
-                    int ys = show_search ? 93 : 53;
-                    int idx = ((my - ys) / 18) + scroll_offset;
+                    int idx = hidx;
                     if (idx >= 0 && idx < (int)files.size()) {
                         double now = now_seconds();
                         bool dbl = (now - last_click_time < 0.4 && click_target == idx);

@@ -707,14 +707,11 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
     const int PH = 620;
     SDL_Rect panel = { (w - PW) / 2, (h - PH) / 2, PW, PH };
 
-    draw_fill_rect(r, panel, {16, 16, 22, 250});
-    draw_outline_rect(r, panel, THEME.accent, 1);
+    draw_panel(r, panel, 12, {16, 16, 22, 248}, {70, 70, 100, 255});
 
-    SDL_Rect accent_bar = { panel.x, panel.y, panel.w, 3 };
-    draw_fill_rect(r, accent_bar, THEME.sidebar_accent);
-
-    SDL_Rect header = { panel.x, panel.y + 3, panel.w, 40 };
-    draw_fill_rect(r, header, {26, 26, 34, 255});
+    SDL_Rect header = { panel.x + 1, panel.y + 1, panel.w - 2, 42 };
+    draw_gradient_v(r, header, {34, 34, 48, 255}, {22, 22, 30, 255});
+    draw_fill_rect(r, {panel.x + 14, panel.y + 43, panel.w - 28, 1}, THEME.sidebar_accent);
     g_fonts.render(r, "Downloads", panel.x + 18, panel.y + 15,
                    THEME.nowplaying, 15, true);
     g_fonts.render(r, "queue tracks and playlists  -  yt-dlp backend",
@@ -725,8 +722,9 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
     int mx, my; SDL_GetMouseState(&mx, &my);
     bool close_hover = (mx >= close_btn.x && mx < close_btn.x + close_btn.w &&
                         my >= close_btn.y && my < close_btn.y + close_btn.h);
-    draw_fill_rect(r, close_btn, close_hover ? SDL_Color{120,40,40,255}
-                                             : SDL_Color{42,42,52,255});
+    draw_fill_rect(r, close_btn, SDL_Color{0,0,0,0});
+    draw_panel(r, close_btn, 6, close_hover ? SDL_Color{150,50,50,255} : SDL_Color{42,42,52,255},
+               close_hover ? SDL_Color{220,90,90,255} : SDL_Color{70,70,90,255}, false);
     g_fonts.render(r, "X", close_btn.x + 9, close_btn.y + 5,
                    close_hover ? SDL_Color{255,160,160,255} : THEME.text, 13, true);
 
@@ -740,11 +738,9 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
     g_fonts.render(r, "URL", LABEL_X, y + 8, THEME.text_dim, 12, true);
     SDL_Rect url_rect = { FIELD_X, y, FIELD_W, 32 };
     impl_->url_rect = url_rect;
-    draw_fill_rect(r, url_rect, {28, 28, 38, 255});
     bool url_focused = (impl_->focus_field == 0);
-    draw_outline_rect(r, url_rect,
-        url_focused ? THEME.sidebar_accent : SDL_Color{60,60,72,255},
-        url_focused ? 2 : 1);
+    draw_panel(r, url_rect, 7, {28, 28, 38, 255},
+               url_focused ? THEME.sidebar_accent : SDL_Color{60,60,72,255}, false);
 
     {
         std::string shown = impl_->url_input;
@@ -785,8 +781,7 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
 
     g_fonts.render(r, "Save to", LABEL_X, y + 8, THEME.text_dim, 12, true);
     SDL_Rect fld = { FIELD_X, y, FIELD_W, 30 };
-    draw_fill_rect(r, fld, {22, 22, 30, 255});
-    draw_outline_rect(r, fld, {60,60,72,255}, 1);
+    draw_panel(r, fld, 7, {22, 22, 30, 255}, {60,60,72,255}, false);
     {
         std::string shown = impl_->out_dir;
         int max_w = fld.w - 16;
@@ -799,9 +794,8 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
     impl_->btn_pick = pick_btn;
     bool pick_hover = (mx >= pick_btn.x && mx < pick_btn.x + pick_btn.w &&
                        my >= pick_btn.y && my < pick_btn.y + pick_btn.h);
-    draw_fill_rect(r, pick_btn, pick_hover ? SDL_Color{54,54,74,255}
-                                           : SDL_Color{38,38,52,255});
-    draw_outline_rect(r, pick_btn, SDL_Color{70,70,90,255}, 1);
+    draw_panel(r, pick_btn, 7, pick_hover ? SDL_Color{54,54,74,255}
+                                           : SDL_Color{38,38,52,255}, SDL_Color{70,70,90,255}, false);
     g_fonts.render(r, "...", pick_btn.x + 24, pick_btn.y + 7,
                    THEME.text, 12, true);
 
@@ -820,8 +814,7 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
         SDL_Color bg = sel ? SDL_Color{70,50,110,255}
                            : (hover ? SDL_Color{42,42,54,255}
                                     : SDL_Color{28,28,38,255});
-        draw_fill_rect(r, qb, bg);
-        draw_outline_rect(r, qb, sel ? THEME.nowplaying : SDL_Color{60,60,72,255}, 1);
+        draw_panel(r, qb, 7, bg, sel ? THEME.nowplaying : SDL_Color{60,60,72,255}, false);
         g_fonts.render(r, qual_labels[i], qb.x + 11, qb.y + 7,
                        sel ? THEME.nowplaying : THEME.text, 12, false);
         qx += qb.w + 6;
@@ -845,9 +838,8 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
     SDL_Color sbg = busy ? SDL_Color{32,32,42,255}
                          : (start_hover ? SDL_Color{42,100,58,255}
                                         : SDL_Color{34,86,48,255});
-    draw_fill_rect(r, start_btn, sbg);
-    draw_outline_rect(r, start_btn,
-                      busy ? SDL_Color{60,60,72,255} : SDL_Color{70,200,110,255}, 1);
+    draw_panel(r, start_btn, 8, sbg,
+               busy ? SDL_Color{60,60,72,255} : SDL_Color{70,200,110,255}, false);
     g_fonts.render(r, busy ? "Downloading..." : "Start Download",
                    start_btn.x + 14, start_btn.y + 9,
                    busy ? THEME.text_dim : SDL_Color{140,255,160,255},
@@ -858,12 +850,11 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
     bool can_cancel = busy;
     bool cancel_hover = can_cancel && (mx >= cancel_btn.x && mx < cancel_btn.x + cancel_btn.w &&
                                        my >= cancel_btn.y && my < cancel_btn.y + cancel_btn.h);
-    draw_fill_rect(r, cancel_btn,
-                   can_cancel ? (cancel_hover ? SDL_Color{110,40,40,255}
-                                              : SDL_Color{82,32,32,255})
-                              : SDL_Color{30,30,40,255});
-    draw_outline_rect(r, cancel_btn,
-                      can_cancel ? SDL_Color{210,90,90,255} : SDL_Color{60,60,72,255}, 1);
+    draw_panel(r, cancel_btn, 8,
+               can_cancel ? (cancel_hover ? SDL_Color{110,40,40,255}
+                                          : SDL_Color{82,32,32,255})
+                          : SDL_Color{30,30,40,255},
+               can_cancel ? SDL_Color{210,90,90,255} : SDL_Color{60,60,72,255}, false);
     g_fonts.render(r, "Cancel", cancel_btn.x + 30, cancel_btn.y + 9,
                    can_cancel ? SDL_Color{255,150,150,255} : THEME.text_dim,
                    12, false);
@@ -872,12 +863,11 @@ void PlaylistDownloader::draw(SDL_Renderer* r, int w, int h) {
     impl_->btn_refresh = refresh_btn;
     bool refresh_hover = !busy && (mx >= refresh_btn.x && mx < refresh_btn.x + refresh_btn.w &&
                                    my >= refresh_btn.y && my < refresh_btn.y + refresh_btn.h);
-    draw_fill_rect(r, refresh_btn,
-                   busy ? SDL_Color{30,30,40,255}
-                        : (refresh_hover ? SDL_Color{44,60,88,255}
-                                         : SDL_Color{32,44,68,255}));
-    draw_outline_rect(r, refresh_btn,
-                      busy ? SDL_Color{60,60,72,255} : SDL_Color{90,140,210,255}, 1);
+    draw_panel(r, refresh_btn, 8,
+               busy ? SDL_Color{30,30,40,255}
+                    : (refresh_hover ? SDL_Color{44,60,88,255}
+                                     : SDL_Color{32,44,68,255}),
+               busy ? SDL_Color{60,60,72,255} : SDL_Color{90,140,210,255}, false);
     g_fonts.render(r, "Refresh Library", refresh_btn.x + 12, refresh_btn.y + 9,
                    busy ? THEME.text_dim : SDL_Color{140,200,255,255}, 12, false);
 
