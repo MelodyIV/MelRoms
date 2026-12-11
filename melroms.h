@@ -153,17 +153,10 @@ public:
     static bool get_to_file(const std::string& url, const fs::path& out_path);
 };
 
-namespace Updater {
-    enum class State { Idle, Checking, Available, Downloading, Ready, UpToDate, Failed };
-    State state();
-    std::string message();
-    void check(bool manual);      // async; manual=true always reports the result
-    void start_download();        // async; installer launches via launch_if_ready()
-    bool launch_if_ready();       // true when the installer was started and the app should exit
-    bool needs_attention();       // prompt is visible
-    void draw(SDL_Renderer*, int w, int h);
-    bool handle_event(const SDL_Event&);
-}
+extern float g_ui_scale;
+extern int g_click_volume;
+Uint32 ui_mouse_state(int* x, int* y);
+#define SDL_GetMouseState(x, y) ui_mouse_state(x, y)
 
 namespace FileDialog {
     std::string open_file(const std::string& title,
@@ -437,6 +430,7 @@ public:
     ~WatchdogsVisualizer();
     void cycle_variant(bool clicked = false);
     void update_auto_cycle();
+    void reset_cycle_timer();
     void set_fps_limit(int fps);
     void set_audio_level(float level, float bass_level);
     void set_audio_bands(float bass, float mid, float treble);
@@ -532,6 +526,11 @@ struct LyricsConfig {
     int  pulse = 0;
     int  wave = 0;
     int  focus_shift = 0;
+    int  inactive_scale = 100;       // percent size of non-active lines
+    int  active_spread = 0;          // px pushed away from the active line
+    bool current_pill = false;       // rounded highlight behind the active line
+    int  pill_opacity = 22;
+    int  pill_pad = 8;
 
     // animation and behaviour
     bool smooth_scroll = true;
@@ -682,9 +681,17 @@ private:
     void merge_downloaded_into_library();
 };
 
+enum PanelId { PN_ARTISTS = 0, PN_FILES, PN_MEDIA, PN_VIS, PN_RECS, PN_LYRICS, PN_COUNT };
+
 class Preferences {
 public:
     struct Keybind { int key = 0; int mods = 0; bool used = false; };
+    // Panel layout: rects are fractions of the area below the menu bar
+    bool layout_custom = false;
+    bool layout_snap = true;
+    bool lyrics_detached = false;
+    float panel_rect[PN_COUNT][4] = {};
+    bool panel_hidden[PN_COUNT] = {};
     bool visible = false;
     bool restart_required = false;
     std::string awaiting_action;
@@ -702,7 +709,24 @@ public:
     bool vis_scanlines = true;
     bool vis_logo = true;
     bool vis_auto_cycle = true;
-    int vis_cycle_seconds = 10;
+    int vis_cycle_seconds = 10;   // 0 = never auto-cycle
+    int click_volume = 100;
+    bool ui_auto_scale = true;
+    int ui_scale = 100;
+    bool vis_background = false;  // visualizer drawn behind the file list
+    int vis_bg_opacity = 60;
+    int seek_style = 0;           // 0 wave, 1 plain bar
+    int seek_amp = 60, seek_speed = 50, seek_height = 16;
+    bool seek_react = true;
+    bool seek_custom_colors = false;
+    int seek_rgb_a = 0x7289DA, seek_rgb_b = 0xB064FA;
+    int vol_style = 0;            // 0 wave, 1 plain bar
+    int vol_width = 100;
+    bool show_timer = true, show_volume = true, show_skip = true;
+    int timer_size = 12;
+    int btn_scale = 100;
+    bool ui_anim = true;
+    int ui_anim_speed = 50;
     void load_config();
     void save_config();
     void set_defaults();
@@ -909,6 +933,16 @@ public:
     SDL_Rect prefs_rect{};
     SettingsInput sui_;
     SDL_Rect album_art_rect_{};
+    SDL_Rect artist_rect_{}, vis_rect_{}, recs_rect_{}, lyrics_rect_{};
+    bool layout_edit_ = false;
+    bool layout_snapshot_pending_ = false;
+    std::vector<int> panel_order_{PN_ARTISTS, PN_FILES, PN_RECS, PN_VIS, PN_MEDIA, PN_LYRICS};
+    int layout_active_ = -1;
+    int layout_mode_ = 0;            // 0 none, 1..15 resize edge bits (L,R,T,B), 16 move
+    int layout_grab_x_ = 0, layout_grab_y_ = 0;
+    SDL_Rect layout_grab_rect_{};
+    struct LayoutButton { SDL_Rect r; std::string id; std::string label; bool on; };
+    std::vector<LayoutButton> layout_buttons_;
     int sidebar_width_ = 350;
     int sidebar_user_w_ = 0;
     bool sidebar_drag_ = false;
@@ -942,6 +976,7 @@ public:
     void draw();
 
     void draw_menu_bar();
+    void update_ui_scale();
     void draw_artist_sidebar(SDL_Rect);
     void draw_main_file_list(SDL_Rect);
     void draw_recommendations_panel(SDL_Rect);
@@ -989,6 +1024,14 @@ public:
     bool start_video(const std::string& path, double offset);
     bool file_list_hit(int mx, int my, int& idx);
     void toggle_swap_panes();
+    void layout_toggle_edit();
+    void layout_reset();
+    void layout_store_defaults(const SDL_Rect defs[PN_COUNT], int body_y, int body_w, int body_h);
+    SDL_Rect layout_resolve(int id, int body_y, int body_w, int body_h) const;
+    bool panel_visible(int id) const;
+    int  panel_at(int mx, int my) const;
+    bool layout_handle_event(const SDL_Event& e);
+    void draw_layout_overlay();
     void toggle_recommendations();
     void toggle_autoplay();
     void select_cookies();

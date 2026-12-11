@@ -303,6 +303,9 @@ void LyricsConfig::load(const std::string& path) {
         B("rainbow", rainbow); I("rainbow_speed", rainbow_speed, 1, 100);
         B("dynamic_color", dynamic_color);
         I("pulse", pulse, 0, 100); I("wave", wave, 0, 20); I("focus_shift", focus_shift, 0, 80);
+        I("inactive_scale", inactive_scale, 50, 100); I("active_spread", active_spread, 0, 60);
+        B("current_pill", current_pill); I("pill_opacity", pill_opacity, 0, 100);
+        I("pill_pad", pill_pad, 0, 40);
         B("smooth_scroll", smooth_scroll); I("scroll_speed", scroll_speed, 1, 40);
         I("anim_speed", anim_speed, 0, 40);
         B("auto_scroll", auto_scroll); B("show_hint", show_hint);
@@ -360,6 +363,8 @@ void LyricsConfig::save(const std::string& path) {
         I("highlight_mode", highlight_mode); B("rainbow", rainbow); I("rainbow_speed", rainbow_speed);
         B("dynamic_color", dynamic_color); I("pulse", pulse); I("wave", wave);
         I("focus_shift", focus_shift);
+        I("inactive_scale", inactive_scale); I("active_spread", active_spread);
+        B("current_pill", current_pill); I("pill_opacity", pill_opacity); I("pill_pad", pill_pad);
         B("smooth_scroll", smooth_scroll); I("scroll_speed", scroll_speed); I("anim_speed", anim_speed);
         B("auto_scroll", auto_scroll); B("show_hint", show_hint); B("dynamic_shadow", dynamic_shadow);
         C("current_line_color", current_line_color); C("upcoming_line_color", upcoming_line_color);
@@ -737,6 +742,8 @@ void LyricsEditor::update() {
     if (impl_->dirty_ && now - impl_->last_parse_time_ >= 0.1) {
         sync_lyrics_from_text();
         impl_->last_parse_time_ = now;
+        if (app_ && app_->current_track == impl_->editing_track_)
+            update_current_line(app_->current_track_position);
     }
     if (!editor_open) return;
 
@@ -1340,10 +1347,10 @@ void LyricsEditor::draw_overlay(SDL_Renderer* r, SDL_Rect rc, SDL_Texture* album
 
 void LyricsEditor::draw_preview(SDL_Renderer* r, SDL_Rect rc) {
     static const std::vector<LyricsLine> sample = {
-        {true, 0.0, "Welcome to your lyrics"}, {true, 3.0, "Every slider updates live"},
-        {true, 6.0, "Glow, outline and shadow"}, {true, 9.0, "Sweep the words as they play"},
-        {true, 12.0, "Make it look like you"}, {true, 15.0, "Premium, bro"},
-        {true, 18.0, "Keep the vibe going"}, {true, 21.0, "Last line, then we loop"}};
+        {true, 0.0, "All the world's a stage,"}, {true, 3.0, "And all the men and women merely players;"},
+        {true, 6.0, "They have their exits and their entrances,"}, {true, 9.0, "And one man in his time plays many parts."},
+        {true, 12.0, "If music be the food of love, play on;"}, {true, 15.0, "Give me excess of it."},
+        {true, 18.0, "To thine own self be true,"}, {true, 21.0, "And it must follow, as the night the day."}};
     double pos = std::fmod(now_seconds(), 24.0);
     int cur = -1;
     for (size_t i = 0; i < sample.size(); ++i) if (sample[i].timestamp <= pos) cur = (int)i;
@@ -1616,7 +1623,8 @@ void LyricsEditor::render_lyrics(SDL_Renderer* r, SDL_Rect rc, const std::vector
         bool line_hl = use_hl && timed && (int)i == cur && act > 0.02f;
         SDL_Color filled = mix_colors(rest, cur_col, line_hl ? 1.0f : act);
 
-        float scale = 1.0f + (C.current_scale / 100.0f - 1.0f) * act;
+        float inact = C.inactive_scale / 100.0f;
+        float scale = inact + (C.current_scale / 100.0f - inact) * act;
         int line_fs = (int)std::lround(fs * scale + act * C.pulse / 100.0f * S.bass * fs * 0.18f);
         bool bold = C.bold_all || (C.bold_current && act > 0.5f);
 
@@ -1652,7 +1660,16 @@ void LyricsEditor::render_lyrics(SDL_Renderer* r, SDL_Rect rc, const std::vector
             else                             x = tr.x + (tr.w - tw) / 2;
             x = std::clamp(x, tr.x - 4, std::max(tr.x - 4, tr.x + tr.w - tw + 4));
             int y = (int)(top + j * (fh + vgap) + fh * 0.5f - th_line * 0.5f);
+            if (timed && cur >= 0 && (int)i != cur)
+                y += (int)(((int)i > cur ? 1 : -1) * (1.0f - act) * C.active_spread);
             if (y + th_line < panel.y || y > panel.y + panel.h) { acc_w += tw; continue; }
+
+            if (C.current_pill && act > 0.05f) {
+                SDL_Rect pill = {x - C.pill_pad, y - C.pill_pad / 2, tw + C.pill_pad * 2, th_line + C.pill_pad};
+                draw_rounded_rect(r, pill, std::min(12, pill.h / 2),
+                                  {cur_col.r, cur_col.g, cur_col.b,
+                                   (Uint8)std::clamp((int)(a * act * C.pill_opacity * 2.55f), 0, 255)});
+            }
 
             bool per_char = spacing != 0 || (C.wave > 0 && act > 0.05f);
 
@@ -3100,6 +3117,23 @@ void Preferences::load_config() {
                 cookies_path = v.get<std::string>();
                 continue;
             }
+            if (k == "layout" && v.is_object()) {
+                layout_custom = v.value("custom", false);
+                layout_snap = v.value("snap", true);
+                lyrics_detached = v.value("lyrics_detached", false);
+                if (v.contains("rects") && v["rects"].is_array()) {
+                    for (size_t i = 0; i < v["rects"].size() && i < (size_t)PN_COUNT; ++i) {
+                        auto& a = v["rects"][i];
+                        if (!a.is_array() || a.size() < 4) continue;
+                        for (int q = 0; q < 4; ++q) panel_rect[i][q] = a[q].get<float>();
+                    }
+                }
+                if (v.contains("hidden") && v["hidden"].is_array()) {
+                    for (size_t i = 0; i < v["hidden"].size() && i < (size_t)PN_COUNT; ++i)
+                        if (v["hidden"][i].is_boolean()) panel_hidden[i] = v["hidden"][i].get<bool>();
+                }
+                continue;
+            }
             if (k == "visualizer_fps") {
                 if (v.is_number_integer()) {
                     int fps = v.get<int>();
@@ -3123,7 +3157,21 @@ void Preferences::load_config() {
                 geti("art_dim", art_dim, 0, 100) ||
                 geti("vis_opacity", vis_opacity, 0, 100) ||
                 geti("vis_sensitivity", vis_sensitivity, 20, 300) ||
-                geti("vis_cycle_seconds", vis_cycle_seconds, 3, 120) ||
+                geti("vis_cycle_seconds", vis_cycle_seconds, 0, 3600) ||
+                geti("click_volume", click_volume, 0, 100) ||
+                geti("ui_scale", ui_scale, 50, 200) ||
+                geti("vis_bg_opacity", vis_bg_opacity, 5, 100) ||
+                geti("seek_style", seek_style, 0, 1) || geti("seek_amp", seek_amp, 0, 100) ||
+                geti("seek_speed", seek_speed, 5, 200) || geti("seek_height", seek_height, 6, 40) ||
+                geti("seek_rgb_a", seek_rgb_a, 0, 0xFFFFFF) || geti("seek_rgb_b", seek_rgb_b, 0, 0xFFFFFF) ||
+                geti("vol_style", vol_style, 0, 1) || geti("vol_width", vol_width, 50, 200) ||
+                geti("timer_size", timer_size, 9, 24) || geti("btn_scale", btn_scale, 70, 160) ||
+                geti("ui_anim_speed", ui_anim_speed, 5, 200) ||
+                getb("vis_background", vis_background) || getb("seek_react", seek_react) ||
+                getb("seek_custom_colors", seek_custom_colors) || getb("show_timer", show_timer) ||
+                getb("show_volume", show_volume) || getb("show_skip", show_skip) ||
+                getb("ui_anim", ui_anim) ||
+                getb("ui_auto_scale", ui_auto_scale) ||
                 getb("vis_scanlines", vis_scanlines) ||
                 getb("vis_logo", vis_logo) ||
                 getb("vis_auto_cycle", vis_auto_cycle)) continue;
@@ -3167,6 +3215,29 @@ void Preferences::save_config() {
         j["vis_sensitivity"] = vis_sensitivity; j["vis_cycle_seconds"] = vis_cycle_seconds;
         j["vis_scanlines"] = vis_scanlines; j["vis_logo"] = vis_logo;
         j["vis_auto_cycle"] = vis_auto_cycle;
+        j["click_volume"] = click_volume; j["ui_scale"] = ui_scale;
+        j["ui_auto_scale"] = ui_auto_scale;
+        j["vis_background"] = vis_background; j["vis_bg_opacity"] = vis_bg_opacity;
+        j["seek_style"] = seek_style; j["seek_amp"] = seek_amp; j["seek_speed"] = seek_speed;
+        j["seek_height"] = seek_height; j["seek_react"] = seek_react;
+        j["seek_custom_colors"] = seek_custom_colors;
+        j["seek_rgb_a"] = seek_rgb_a; j["seek_rgb_b"] = seek_rgb_b;
+        j["vol_style"] = vol_style; j["vol_width"] = vol_width;
+        j["show_timer"] = show_timer; j["show_volume"] = show_volume; j["show_skip"] = show_skip;
+        j["timer_size"] = timer_size; j["btn_scale"] = btn_scale;
+        j["ui_anim"] = ui_anim; j["ui_anim_speed"] = ui_anim_speed;
+        {
+            json lay = json::object();
+            lay["custom"] = layout_custom; lay["snap"] = layout_snap;
+            lay["lyrics_detached"] = lyrics_detached;
+            lay["rects"] = json::array(); lay["hidden"] = json::array();
+            for (int i = 0; i < PN_COUNT; ++i) {
+                lay["rects"].push_back(json::array({panel_rect[i][0], panel_rect[i][1],
+                                                    panel_rect[i][2], panel_rect[i][3]}));
+                lay["hidden"].push_back(panel_hidden[i]);
+            }
+            j["layout"] = lay;
+        }
         {
             const Theme def{};
             for (auto& tf : theme_fields()) {

@@ -3,6 +3,23 @@
 #include <ctime>
 
 using json = nlohmann::json;
+static bool g_files_transparent = false;
+static bool g_anim_on = true;
+static float g_anim_speed = 0.5f;
+
+// Colour that drifts between two theme colours over time (same feel as the scrollbar thumbs).
+static SDL_Color pulse_col(SDL_Color a, SDL_Color b, float phase = 0.0f) {
+    if (!g_anim_on) return a;
+    float k = 0.5f + 0.5f * std::sin(SDL_GetTicks() / 1000.0f * g_anim_speed * 4.0f + phase);
+    return {(Uint8)(a.r + (b.r - a.r) * k), (Uint8)(a.g + (b.g - a.g) * k),
+            (Uint8)(a.b + (b.b - a.b) * k), 255};
+}
+// Horizontal accent line with a colour wave travelling along it.
+static void draw_anim_line(SDL_Renderer* r, SDL_Rect rc, SDL_Color a, SDL_Color b) {
+    if (!g_anim_on) { draw_fill_rect(r, rc, a); return; }
+    for (int x = 0; x < rc.w; x += 6)
+        draw_fill_rect(r, {rc.x + x, rc.y, std::min(6, rc.w - x), rc.h}, pulse_col(a, b, x * 0.03f));
+}
 
 #ifdef _WIN32
   #ifndef WIN32_LEAN_AND_MEAN
@@ -341,11 +358,11 @@ App::App() {
         {"DSP",       [this]() { show_dsp_panel = !show_dsp_panel; dsp_drag_slider = -1; }},
         {"Search",    [this]() { toggle_search(); }},
         {"Downloads", [this]() { if (playlist_dl) playlist_dl->toggle(); }},
-        {"Update",    [this]() { Updater::check(true); needs_redraw = true; }},
     };
     sidebar_sparkle = std::make_unique<ASCIISparkle>(0, 0, 350, 600);
     title_sparkle   = std::make_unique<ASCIISparkle>(400, 30, 400, 50);
     click_sound = generate_click_sound();
+    apply_prefs();
     youtube.set_app(this);
     g_fonts.font(10, false); g_fonts.font(11, false); g_fonts.font(12, false);
     g_fonts.font(13, false); g_fonts.font(14, true);
@@ -686,7 +703,7 @@ void App::draw_dsp_panel() {
                 if (norm < 0) norm = 0; if (norm > 1) norm = 1;
                 int ty = eq_top + eq_h - (int)(norm * eq_h);
                 SDL_Rect thumb = { bx + band_w / 2 - 6, ty - 3, 12, 6 };
-                draw_fill_rect(renderer, thumb, THEME.sidebar_accent);
+                draw_fill_rect(renderer, thumb, pulse_col(THEME.sidebar_accent, THEME.nowplaying, bx * 0.05f));
             }
             g_fonts.render(renderer, "20 Hz",
                            band_x0, eq_top + eq_h + 4, THEME.text_dim, 10, false);
@@ -726,7 +743,7 @@ void App::draw_dsp_panel() {
                 ? std::clamp((value - param.min_val) / range, 0.0f, 1.0f) : 0.0f;
             SDL_Rect filled = track;
             filled.w = (int)(track.w * normalized);
-            if (filled.w > 0) draw_fill_rect(renderer, filled, THEME.nowplaying);
+            if (filled.w > 0) draw_fill_rect(renderer, filled, pulse_col(THEME.nowplaying, THEME.blurple));
             draw_filled_circle(renderer, track.x + (int)(track.w * normalized),
                                track.y + track.h / 2, 5, THEME.accent_green);
         }
@@ -750,15 +767,6 @@ void App::update(double dt) {
     (void)dt;
     double t = now_seconds();
     process_error_queue();
-    {
-        static int last_upd = -1;
-        int cur = (int)Updater::state();
-        if (cur != last_upd || cur == (int)Updater::State::Downloading) {
-            last_upd = cur;
-            needs_redraw = true;
-        }
-        if (Updater::launch_if_ready()) { running = false; return; }
-    }
 
     if (playlist_dl) playlist_dl->update();
     if (recommendations_worker_done_.load() && recommendations_worker_.joinable()) {
@@ -1022,7 +1030,7 @@ void App::update(double dt) {
 void App::add_downloaded_to_library(const Track& t) {
     if (t.path.empty()) return;
 
-    std::string artist_name = t.artist.empty() ? "YouTube" : t.artist;
+    const std::string artist_name = "YouTube";
     auto it = std::find_if(library.artists.begin(), library.artists.end(),
                            [&](const Artist& a){ return a.name == artist_name; });
     if (it == library.artists.end()) {
@@ -1056,6 +1064,8 @@ void App::add_downloaded_to_library(const Track& t) {
 
 void App::draw() {
     SDL_GetWindowSize(window, &win_w, &win_h);
+    win_w = (int)std::ceil(win_w / g_ui_scale);
+    win_h = (int)std::ceil(win_h / g_ui_scale);
     int w = win_w, h = win_h;
     int menu_h = std::min(28, std::max(0, h));
     int body_h = std::max(0, h - menu_h);
@@ -1102,9 +1112,34 @@ void App::draw() {
         int fh = std::max(1, (int)s), fw = std::max(1, (int)(s * media_ar));
         return SDL_Rect{box.x + (box.w - fw) / 2, box.y + (box.h - fh) / 2, fw, fh};
     };
-    media_box_rect_ = swap_panes_ ? center : left_bottom;
-    if (!swap_panes_) { media_rect_ = fit_media(left_bottom); file_list_rect_ = center; }
-    else              { media_rect_ = fit_media(center);      file_list_rect_ = left_bottom; }
+
+    SDL_Rect defs[PN_COUNT];
+    const int rw_def = recommendations_width > 0 ? recommendations_width
+                                                 : std::min(350, std::max(200, w / 4));
+    defs[PN_ARTISTS] = {0, menu_h, sidebar_w, std::max(0, body_h - art_h)};
+    defs[PN_FILES]   = swap_panes_ ? left_bottom : center;
+    defs[PN_MEDIA]   = swap_panes_ ? center : left_bottom;
+    defs[PN_VIS]     = {sidebar_w, h - v_h, center_w, v_h};
+    defs[PN_RECS]    = {w - rw_def, menu_h, rw_def, list_h};
+    defs[PN_LYRICS]  = {center.x + center.w / 4, center.y + center.h / 4,
+                        std::max(120, center.w / 2), std::max(80, center.h / 2)};
+    if (layout_snapshot_pending_) {
+        layout_store_defaults(defs, menu_h, w, body_h);
+        layout_snapshot_pending_ = false;
+    }
+    SDL_Rect pr[PN_COUNT];
+    for (int i = 0; i < PN_COUNT; ++i)
+        pr[i] = prefs.layout_custom ? layout_resolve(i, menu_h, w, body_h) : defs[i];
+    if (prefs.layout_custom && show_recommendations) recommendations_width = pr[PN_RECS].w;
+    for (int i = 0; i < PN_COUNT; ++i) if (!panel_visible(i)) pr[i] = {0, 0, 0, 0};
+
+    artist_rect_ = pr[PN_ARTISTS];
+    file_list_rect_ = pr[PN_FILES];
+    media_box_rect_ = pr[PN_MEDIA];
+    media_rect_ = media_box_rect_.w > 0 ? fit_media(media_box_rect_) : SDL_Rect{0, 0, 0, 0};
+    vis_rect_ = pr[PN_VIS];
+    recs_rect_ = pr[PN_RECS];
+    lyrics_rect_ = pr[PN_LYRICS];
     album_art_rect_ = media_rect_;
     SDL_SetRenderDrawColor(renderer, THEME.bg.r, THEME.bg.g, THEME.bg.b, 255);
     SDL_RenderClear(renderer);
@@ -1114,28 +1149,25 @@ void App::draw() {
         title_sparkle->width = 400; title_sparkle->height = 50;
     }
 
+    g_anim_on = prefs.ui_anim;
+    g_anim_speed = prefs.ui_anim_speed / 100.0f;
     draw_menu_bar();
-    draw_artist_sidebar({0, menu_h, sidebar_w, std::max(0, body_h - art_h)});
-    draw_main_file_list(file_list_rect_);
 
-    if (show_recommendations && recommendations_width > 0)
-        draw_recommendations_panel({w - recommendations_width, menu_h,
-                                    recommendations_width, list_h});
-
-    if (visualizer_enabled && visualizer) {
-        SDL_Rect vr0 = {sidebar_w, h - v_h, w - sidebar_w - recommendations_width, v_h};
-        draw_fill_rect(renderer, vr0, {0,0,0,255});
-        visualizer->draw(renderer, vr0);
-    } else {
-        SDL_Rect vr = {sidebar_w, h - v_h, w - sidebar_w - recommendations_width, v_h};
+    auto draw_vis_panel = [&]() {
+        SDL_Rect vr = vis_rect_;
         draw_fill_rect(renderer, vr, {0,0,0,255});
-        draw_outline_rect(renderer, vr, THEME.border, 1);
-        draw_text("VISUALIZER DISABLED [CTRL+V TO TOGGLE]",
-                  vr.x + vr.w/2 - 180, vr.y + vr.h/2 - 10, THEME.text_dim, true);
-    }
+        if (visualizer_enabled && visualizer) {
+            visualizer->draw(renderer, vr);
+        } else {
+            draw_outline_rect(renderer, vr, THEME.border, 1);
+            draw_text("VISUALIZER DISABLED [CTRL+V TO TOGGLE]",
+                      vr.x + vr.w/2 - 180, vr.y + vr.h/2 - 10, THEME.text_dim, true);
+        }
+    };
 
+    auto draw_media_panel = [&]() {
     SDL_Rect art_rect = media_rect_;
-    draw_fill_rect(renderer, media_box_rect_, swap_panes_ ? THEME.bg : THEME.sidebar);
+    draw_fill_rect(renderer, media_box_rect_, (swap_panes_ && !prefs.layout_custom) ? THEME.bg : THEME.sidebar);
     draw_fill_rect(renderer, art_rect, {5,5,10,255});
 
     bool is_video_track = (!current_track.empty()
@@ -1193,7 +1225,8 @@ void App::draw() {
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
     draw_fill_rect(renderer, art_rect, {0, 0, 0, (Uint8)(prefs.art_dim * 255 / 100)});
 
-    if (show_lyrics_overlay && lyrics) {
+    const bool lyr_detached = prefs.layout_custom && prefs.lyrics_detached;
+    if (show_lyrics_overlay && lyrics && !lyr_detached) {
         const auto& lyr_lines = lyrics->get_lyrics_for_display();
         if (!lyr_lines.empty()) {
             SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
@@ -1201,7 +1234,7 @@ void App::draw() {
         }
     }
 
-    if (lyrics && show_lyrics_overlay) {
+    if (lyrics && show_lyrics_overlay && !lyr_detached) {
         lyrics->draw_overlay(renderer, art_rect, current_album_art);
     }
 
@@ -1226,18 +1259,61 @@ void App::draw() {
         draw_fill_rect(renderer, {bx + 13, by + 16, 5, 2}, ic);
         draw_fill_rect(renderer, {bx + 16, by + 13, 2, 5}, ic);
     }
+    };
 
-    if (show_search) {
-        SDL_Rect sr = {file_list_rect_.x, file_list_rect_.y, file_list_rect_.w, 40};
-        draw_fill_rect(renderer, sr, THEME.menu_bg);
-        draw_line_c(renderer, sr.x, sr.y + 39, sr.x + sr.w, sr.y + 39, THEME.blurple);
-        std::string q = search_query.empty() ? "_" : search_query;
-        SDL_RenderSetClipRect(renderer, &sr);
-        draw_text(" Search: " + q + "_",
-                  sr.x + 15, sr.y + 12, THEME.search_accent, true);
-        SDL_RenderSetClipRect(renderer, nullptr);
+    auto draw_files_panel = [&]() {
+        draw_main_file_list(file_list_rect_);
+        if (show_search) {
+            SDL_Rect sr = {file_list_rect_.x, file_list_rect_.y, file_list_rect_.w, 40};
+            draw_fill_rect(renderer, sr, THEME.menu_bg);
+            draw_anim_line(renderer, {sr.x, sr.y + 39, sr.w, 1}, THEME.blurple, THEME.nowplaying);
+            std::string q = search_query.empty() ? "_" : search_query;
+            SDL_RenderSetClipRect(renderer, &sr);
+            draw_text(" Search: " + q + "_",
+                      sr.x + 15, sr.y + 12, THEME.search_accent, true);
+            SDL_RenderSetClipRect(renderer, nullptr);
+        }
+    };
+
+    auto draw_lyrics_panel = [&]() {
+        SDL_Rect lr = lyrics_rect_;
+        draw_fill_rect(renderer, lr, THEME.sidebar);
+        draw_fill_rect(renderer, lr, {0, 0, 0, (Uint8)(lyrics ? lyrics->config.media_dim * 255 / 100 : 0)});
+        if (lyrics && show_lyrics_overlay) lyrics->draw_overlay(renderer, lr, current_album_art);
+    };
+
+    swap_button_rect_ = {0, 0, 0, 0};
+    const bool vis_bg = prefs.vis_background && visualizer_enabled && visualizer;
+    for (int id : panel_order_) {
+        if (!panel_visible(id)) continue;
+        if (vis_bg && id == PN_VIS) continue;
+        g_files_transparent = false;
+        if (vis_bg && id == PN_FILES) {
+            draw_fill_rect(renderer, file_list_rect_, {0, 0, 0, 255});
+            float old_op = visualizer->opacity;
+            visualizer->opacity = prefs.vis_bg_opacity / 100.0f;
+            visualizer->draw(renderer, file_list_rect_);
+            visualizer->opacity = old_op;
+            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+            g_files_transparent = true;
+        }
+        switch (id) {
+        case PN_ARTISTS: draw_artist_sidebar(artist_rect_); break;
+        case PN_FILES:   draw_files_panel(); break;
+        case PN_RECS:    draw_recommendations_panel(recs_rect_); break;
+        case PN_VIS:     draw_vis_panel(); break;
+        case PN_MEDIA:   draw_media_panel(); break;
+        case PN_LYRICS:  draw_lyrics_panel(); break;
+        default: break;
+        }
+        if (prefs.layout_custom && !layout_edit_) {
+            const SDL_Rect* pbr = id == PN_ARTISTS ? &artist_rect_ : id == PN_FILES ? &file_list_rect_
+                : id == PN_RECS ? &recs_rect_ : id == PN_VIS ? &vis_rect_
+                : id == PN_MEDIA ? &media_box_rect_ : &lyrics_rect_;
+            draw_outline_rect(renderer, *pbr, THEME.border, 1);
+        }
     }
-
+    if (layout_edit_) draw_layout_overlay();
     if (show_preferences) draw_preferences();
     draw_context_menu();
     draw_lyrics_context_menu();
@@ -1250,7 +1326,6 @@ void App::draw() {
     }
     if (properties.is_open()) properties.draw(renderer, w, h);
     if (playlist_dl) playlist_dl->draw(renderer, w, h);
-    Updater::draw(renderer, w, h);
 
     if (show_dsp_panel) draw_dsp_panel();
 
@@ -1259,15 +1334,36 @@ void App::draw() {
     for (auto& p : ascii_particles) p.draw(renderer);
 }
 
+void App::update_ui_scale() {
+    int pw = 0, ph = 0;
+    SDL_GetWindowSize(window, &pw, &ph);
+    float s = 1.0f;
+    if (!is_loading && pw > 0 && ph > 0) {
+        if (prefs.ui_auto_scale)
+            s = std::clamp(std::min(pw / 1280.0f, ph / 800.0f), 1.0f, 3.0f);
+        s *= prefs.ui_scale / 100.0f;
+        // keep enough logical room for the layout
+        s = std::min({s, pw / 900.0f, ph / 560.0f});
+        s = std::max(0.75f, std::floor(s * 4.0f + 0.5f) / 4.0f);
+        if (s * 900.0f > pw || s * 560.0f > ph) s = std::max(0.75f, std::floor(std::min(pw / 900.0f, ph / 560.0f) * 4.0f) / 4.0f);
+        s = std::max(0.75f, s);
+    }
+    if (s != g_ui_scale) {
+        g_ui_scale = s;
+        SDL_RenderSetScale(renderer, s, s);
+        needs_redraw = true;
+    }
+}
+
 void App::run() {
     running = true;
     load_history_from_logs();
-    Updater::check(false);
     double prev = now_seconds();
     while (running) {
         double now = now_seconds();
         double dt = now - prev; prev = now;
         if (dt > 0.1) dt = 0.1;
+        update_ui_scale();
         handle_events();
         if (!sui_.pending.empty()) run_settings_action();
         update(dt);
@@ -1281,6 +1377,7 @@ void App::run() {
             if (!is_loading) needs_redraw = true;
         } else {
             if (visualizer_enabled && visualizer && focused) needs_redraw = true;
+            if (prefs.ui_anim && focused) needs_redraw = true;
             if (show_preferences && sui_.tab == 3) needs_redraw = true;
             if (show_lyrics_overlay && lyrics && audio.is_playing() &&
                 !lyrics->get_lyrics_for_display().empty()) needs_redraw = true;
@@ -1300,12 +1397,15 @@ void App::run() {
 void App::draw_menu_bar() {
     int w = win_w;
     draw_fill_rect(renderer, {0, 0, w, 28}, THEME.header_bg);
+    draw_anim_line(renderer, {0, 27, w, 1}, THEME.border, THEME.sidebar_accent);
     int x = 10, mx, my; SDL_GetMouseState(&mx, &my);
     for (auto& [label, fn] : menus) {
         int tw, th; g_fonts.measure(label, 13, false, tw, th);
         SDL_Rect r = { x, 0, tw + 15, 28 };
-        if (mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h)
+        if (mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h) {
             draw_fill_rect(renderer, r, THEME.sidebar);
+            draw_anim_line(renderer, {r.x, 26, r.w, 2}, THEME.nowplaying, THEME.blurple);
+        }
         draw_text(label, x + 7, 5, THEME.text);
         x += r.w;
     }
@@ -1317,51 +1417,134 @@ void App::draw_menu_bar() {
     draw_text(rec_label, rr.x + 5, 5, THEME.text);
     recommendations_button_rect = rr;
 
-    int seek_x = sidebar_width_, seek_w = std::min(400, std::max(0, w - sidebar_width_ - 300));
-    SDL_Rect seek = { seek_x, 10, seek_w, 8 };
-    seek_bar_rect = seek;
-    draw_rounded_rect(renderer, seek, 4, THEME.border);
-    if (track_length > 0) {
-        double prog = std::min(1.0, current_track_position / track_length);
-        draw_rounded_rect(renderer, {seek_x, 10, (int)(seek_w * prog), 8}, 4, THEME.sidebar_accent);
+    const double tnow = SDL_GetTicks() / 1000.0;
+    const bool playing_now = audio.is_playing() && !is_paused;
+    const float bass_v = playing_now ? dsp.bass_level() : 0.0f;
+    const float mid_v = playing_now ? dsp.mid_level() : 0.0f;
+    const float treb_v = playing_now ? dsp.treble_level() : 0.0f;
+    auto mixc = [](SDL_Color a, SDL_Color b, float t) {
+        t = std::clamp(t, 0.0f, 1.0f);
+        return SDL_Color{(Uint8)(a.r + (b.r - a.r) * t), (Uint8)(a.g + (b.g - a.g) * t),
+                         (Uint8)(a.b + (b.b - a.b) * t), 255};
+    };
+    SDL_Color wave_a = THEME.blurple, wave_b = THEME.nowplaying;
+    if (prefs.seek_custom_colors) {
+        wave_a = {(Uint8)(prefs.seek_rgb_a >> 16), (Uint8)(prefs.seek_rgb_a >> 8), (Uint8)prefs.seek_rgb_a, 255};
+        wave_b = {(Uint8)(prefs.seek_rgb_b >> 16), (Uint8)(prefs.seek_rgb_b >> 8), (Uint8)prefs.seek_rgb_b, 255};
     }
-    g_fonts.render(renderer,
-                   format_time(current_track_position) + " / " + format_time(track_length),
-                   seek_x + seek_w + 5, 6, THEME.text_dim, 10, false);
+    // real spectrum, smoothed (fast attack, slow decay)
+    constexpr int kBands = 48;
+    static float spec[kBands] = {};
+    {
+        float raw[kBands] = {};
+        if (playing_now) dsp.spectrum(raw, kBands);
+        for (int i = 0; i < kBands; ++i)
+            spec[i] = raw[i] > spec[i] ? spec[i] + (raw[i] - spec[i]) * 0.6f : spec[i] * 0.86f;
+    }
+    // Spectrum wave bar: columns follow the live audio spectrum; the played part is coloured.
+    auto wave_bar = [&](SDL_Rect r, double prog, bool plain, float amp, float speed, bool react) {
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        const int cy = r.y + r.h / 2;
+        const int fill_w = (int)(r.w * std::clamp(prog, 0.0, 1.0));
+        if (plain) {
+            draw_rounded_rect(renderer, {r.x, cy - 3, r.w, 6}, 3, THEME.border);
+            if (fill_w > 0) {
+                for (int px = 0; px < fill_w; px += 2)
+                    draw_fill_rect(renderer, {r.x + px, cy - 3, std::min(2, fill_w - px), 6},
+                                   mixc(wave_a, wave_b, px / (float)std::max(1, r.w)));
+            }
+        } else {
+            // each column shows a real spectrum band from the audio output
+            const float gain = amp * (react ? 1.0f : 0.0f);
+            const float idle = 0.5f + 0.5f * std::sin((float)tnow * speed * 0.05f);
+            for (int px = 0; px < r.w; px += 3) {
+                float t = px / (float)std::max(1, r.w - 1);
+                float fb = t * (kBands - 1);
+                int b0 = (int)fb; int b1 = std::min(kBands - 1, b0 + 1);
+                float lv = spec[b0] + (spec[b1] - spec[b0]) * (fb - b0);
+                bool done = px < fill_w;
+                float hh = 1.5f + lv * gain * (r.h * 0.5f - 1.5f) * 1.6f;
+                if (!react || !playing_now) hh = 1.5f + idle * 0.8f * amp;
+                hh = std::min(hh, r.h * 0.5f);
+                SDL_Color c = done ? mixc(wave_a, wave_b, t + lv * 0.4f) : THEME.border;
+                c.a = done ? 255 : 150;
+                draw_fill_rect(renderer, {r.x + px, (int)(cy - hh), 2, std::max(2, (int)(hh * 2))}, c);
+            }
+        }
+        if (prog >= 0.0) {
+            int hx = r.x + fill_w;
+            draw_fill_rect(renderer, {hx - 1, r.y, 2, r.h}, pulse_col({255, 255, 255, 255}, wave_b));
+        }
+    };
 
-    int vol_x = w - 130, vol_w = 100, yc = 14;
-    SDL_Rect vol = { vol_x, yc - 4, vol_w, 8 };
-    draw_rounded_rect(renderer, vol, 4, THEME.border);
-    if (!is_muted)
-        draw_rounded_rect(renderer, {vol_x, yc - 4, (int)(vol_w * volume), 8}, 4, THEME.sidebar_accent);
+    const int bar_h = std::min(prefs.seek_height, 26);
+    const int timer_w = prefs.show_timer ? 110 + (prefs.timer_size - 10) * 6 : 0;
+    int seek_x = sidebar_width_, seek_w = std::min(400, std::max(0, w - sidebar_width_ - 300 - (timer_w - 110)));
+    SDL_Rect seek = { seek_x, 14 - bar_h / 2, seek_w, bar_h };
+    seek_bar_rect = seek;
+    {
+        double prog = track_length > 0 ? std::min(1.0, current_track_position / track_length) : 0.0;
+        wave_bar(seek, prog, prefs.seek_style == 1, prefs.seek_amp / 100.0f, (float)prefs.seek_speed, prefs.seek_react);
+    }
+    if (prefs.show_timer)
+        g_fonts.render(renderer,
+                       format_time(current_track_position) + " / " + format_time(track_length),
+                       seek_x + seek_w + 8, 14 - prefs.timer_size / 2 - 2, THEME.col_time, prefs.timer_size, false);
 
-    int bsx = vol_x - 150;
+    const int vol_w = prefs.vol_width;
+    int vol_x = w - 30 - vol_w, yc = 14;
+    SDL_Rect vol = { vol_x, yc - 10, vol_w, 20 };
+    if (prefs.show_volume) {
+        wave_bar(vol, is_muted ? 0.0 : volume, prefs.vol_style == 1,
+                 prefs.seek_amp / 100.0f * 0.7f, (float)prefs.seek_speed * 0.8f, prefs.seek_react);
+    } else {
+        vol = {0, 0, 0, 0};
+        vol_x = w - 30;
+    }
+
+    const float bs = prefs.btn_scale / 100.0f;
+    int bsx = vol_x - (int)(150 * bs) - (prefs.show_volume ? 20 : 0);
     const char* keys[] = {"prev", "play", "next"};
-    int xs[] = {bsx, bsx + 42, bsx + 84};
+    int xs[] = {bsx, bsx + (int)(42 * bs), bsx + (int)(84 * bs)};
     ctrl_rects.clear();
+    static float hov_anim[3] = {0, 0, 0};
     for (int i = 0; i < 3; ++i) {
+        if (i != 1 && !prefs.show_skip) continue;
         bool big = (i == 1);
-        int half = big ? 12 : 10;
+        int half = (int)((big ? 12 : 10) * bs);
         SDL_Rect r = { xs[i] - half - 2, yc - half - 2, half * 2 + 4, half * 2 + 4 };
         ctrl_rects[keys[i]] = r;
         bool hov = (mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h);
+        float target = hov ? 1.0f : 0.0f;
+        if (prefs.ui_anim) hov_anim[i] += (target - hov_anim[i]) * std::min(1.0f, 0.12f + prefs.ui_anim_speed / 400.0f);
+        else hov_anim[i] = target;
+        if (std::abs(target - hov_anim[i]) > 0.01f) needs_redraw = true;
+        float ha = hov_anim[i];
         if (big) {
-            SDL_Rect pill = { xs[i] - 14, yc - 11, 28, 22 };
-            draw_panel(renderer, pill, 11, hov ? THEME.blurple : THEME.sidebar_accent,
-                       hov ? THEME.accent : THEME.blurple, false);
-        } else if (hov) {
-            draw_panel(renderer, {xs[i] - 12, yc - 11, 24, 22}, 9, THEME.sidebar,
-                       THEME.border, false);
+            const SDL_Color base = mixc(THEME.blurple, THEME.accent_sidebar, ha);
+            int R = (int)(12 * bs);
+            if (prefs.ui_anim && playing_now) {
+                float pulse = 0.5f + 0.5f * std::sin((float)tnow * 3.0f);
+                draw_filled_circle(renderer, xs[i], yc, R + 2 + (int)(pulse * 2 + bass_v * 3), {base.r, base.g, base.b, (Uint8)(30 + pulse * 30)});
+            }
+            if (ha > 0.01f) draw_filled_circle(renderer, xs[i], yc, R + 2, {base.r, base.g, base.b, (Uint8)(70 * ha)});
+            draw_filled_circle(renderer, xs[i], yc, R, {THEME.border.r, THEME.border.g, THEME.border.b, 255});
+            draw_filled_circle(renderer, xs[i], yc, R - 1, base);
+            draw_filled_circle(renderer, xs[i], yc - 3, R * 2 / 3, {255, 255, 255, 28});
+            draw_filled_circle(renderer, xs[i], yc + 3, R / 2, {0, 0, 0, 30});
+        } else if (ha > 0.01f) {
+            draw_panel(renderer, {xs[i] - 12, yc - 11, 24, 22}, 9,
+                       mixc(THEME.header_bg, THEME.sidebar, ha), THEME.border, false);
         }
         SDL_Color ic = big ? SDL_Color{255, 255, 255, 255}
-                           : (hov ? THEME.accent : THEME.text);
+                           : mixc(THEME.text, THEME.accent_sidebar, ha);
         int cx = xs[i];
         if (i == 1) {
             if (is_paused) {
-                draw_triangle(renderer, cx - 4, yc - 6, cx - 4, yc + 6, cx + 6, yc, ic);
+                draw_triangle(renderer, cx - 3, yc - 6, cx - 3, yc + 6, cx + 6, yc, ic);
             } else {
-                draw_fill_rect(renderer, {cx - 5, yc - 6, 4, 12}, ic);
-                draw_fill_rect(renderer, {cx + 1, yc - 6, 4, 12}, ic);
+                draw_rounded_rect(renderer, {cx - 5, yc - 6, 4, 12}, 1, ic);
+                draw_rounded_rect(renderer, {cx + 1, yc - 6, 4, 12}, 1, ic);
             }
         } else if (i == 0) {
             draw_fill_rect(renderer, {cx - 6, yc - 6, 2, 12}, ic);
@@ -1372,12 +1555,13 @@ void App::draw_menu_bar() {
         }
     }
     ctrl_rects["vol"] = vol;
+    ctrl_rects["mute"] = prefs.show_volume ? SDL_Rect{vol_x - 24, 6, 20, 20} : SDL_Rect{0, 0, 0, 0};
 }
 
 void App::draw_artist_sidebar(SDL_Rect rc) {
     draw_fill_rect(renderer, rc, THEME.sidebar);
     draw_fill_rect(renderer, {rc.x, rc.y, rc.w, 22}, THEME.header_bg);
-    draw_fill_rect(renderer, {rc.x, rc.y + 21, rc.w, 1}, THEME.sidebar_accent);
+    draw_anim_line(renderer, {rc.x, rc.y + 21, rc.w, 1}, THEME.sidebar_accent, THEME.nowplaying);
     draw_text("Artist / Album", rc.x + 8, rc.y + 3, THEME.sidebar_accent, true);
     {
         std::string cnt = std::to_string(library.artists.size());
@@ -1408,7 +1592,7 @@ void App::draw_artist_sidebar(SDL_Rect rc) {
         if (hov && !selected) draw_fill_rect(renderer, row, THEME.row_select);
         if (selected) {
             draw_fill_rect(renderer, row, THEME.row_select);
-            draw_fill_rect(renderer, {row.x, row.y, 3, row.h}, THEME.nowplaying);
+            draw_fill_rect(renderer, {row.x, row.y, 3, row.h}, pulse_col(THEME.nowplaying, THEME.blurple, idx * 0.0f));
         }
         draw_fill_rect(renderer, {rc.x + 6, ry + row_h - 1, rc.w - 12, 1}, THEME.row_line);
         SDL_Color col = selected ? THEME.nowplaying : THEME.col_artist;
@@ -1442,11 +1626,17 @@ void App::draw_artist_sidebar(SDL_Rect rc) {
                              ((double)max_visible_artists / library.artists.size())));
         int sb_y = rc.y + 25 + (int)((content_h - sb_h) * pct);
         draw_fill_rect(renderer, {rc.x + rc.w - 4, rc.y + 25, 3, content_h}, THEME.border);
-        draw_fill_rect(renderer, {rc.x + rc.w - 4, sb_y, 3, sb_h}, THEME.sidebar_accent);
+        SDL_Color thumb = THEME.sidebar_accent;
+        if (prefs.ui_anim) {
+            float k = 0.5f + 0.5f * std::sin(SDL_GetTicks() / 1000.0f * prefs.ui_anim_speed / 25.0f + sb_y * 0.02f);
+            thumb = {(Uint8)(thumb.r + (THEME.nowplaying.r - thumb.r) * k), (Uint8)(thumb.g + (THEME.nowplaying.g - thumb.g) * k),
+                     (Uint8)(thumb.b + (THEME.nowplaying.b - thumb.b) * k), 255};
+        }
+        draw_fill_rect(renderer, {rc.x + rc.w - 4, sb_y, 3, sb_h}, thumb);
     }
     if (sidebar_sparkle) sidebar_sparkle->draw(renderer);
     // splitter handle
-    bool sh = sidebar_drag_ || std::abs(mx - (rc.x + rc.w)) <= 4;
+    bool sh = !prefs.layout_custom && (sidebar_drag_ || std::abs(mx - (rc.x + rc.w)) <= 4);
     draw_fill_rect(renderer, {rc.x + rc.w - 1, rc.y, 1, rc.h},
                    sh ? THEME.nowplaying : THEME.border);
 }
@@ -1455,7 +1645,7 @@ void App::draw_main_file_list(SDL_Rect rc) {
     SDL_RenderSetClipRect(renderer, &rc);
     SDL_Rect ar = rc;
     if (show_search) { ar.y += 40; ar.h -= 40; }
-    draw_fill_rect(renderer, ar, THEME.list_bg);
+    draw_fill_rect(renderer, ar, g_files_transparent ? SDL_Color{THEME.list_bg.r, THEME.list_bg.g, THEME.list_bg.b, 110} : THEME.list_bg);
     draw_fill_rect(renderer, {ar.x, ar.y, ar.w, 22}, THEME.header_bg);
 
     const int prefix_x = ar.x + 5;
@@ -1488,7 +1678,7 @@ void App::draw_main_file_list(SDL_Rect rc) {
             draw_fill_rect(renderer, {cx + cw - 1, ar.y + 4, 1, 14}, THEME.border);
         }
     }
-    draw_fill_rect(renderer, {ar.x, ar.y + 21, ar.w, 1}, THEME.sidebar_accent);
+    draw_anim_line(renderer, {ar.x, ar.y + 21, ar.w, 1}, THEME.sidebar_accent, THEME.nowplaying);
 
     auto& files = get_current_files();
     int vs = scroll_offset;
@@ -1518,7 +1708,7 @@ void App::draw_main_file_list(SDL_Rect rc) {
         SDL_Rect rowr = {ar.x, ry - 2, ar.w, 18};
         if (active) {
             draw_fill_rect(renderer, rowr, THEME.row_select);
-            draw_fill_rect(renderer, {rowr.x, rowr.y, 3, rowr.h}, THEME.nowplaying);
+            draw_fill_rect(renderer, {rowr.x, rowr.y, 3, rowr.h}, pulse_col(THEME.nowplaying, THEME.blurple));
         } else if (i % 2) {
             draw_fill_rect(renderer, rowr, THEME.row_alt);
         }
@@ -1543,7 +1733,6 @@ void App::draw_main_file_list(SDL_Rect rc) {
     draw_fill_rect(renderer, {ar.x, ar.y + ar.h - 22, ar.w, 22}, THEME.header_bg);
     std::string footer = "Total Items: " + std::to_string(files.size());
     if (!play_queue.empty()) footer += " [Q:" + std::to_string(play_queue.size()) + "]";
-    footer += "  -  right-click a column header to add/remove columns";
     draw_text(footer, ar.x + 10, ar.y + ar.h - 18, THEME.text_dim);
     SDL_RenderSetClipRect(renderer, nullptr);
 }
@@ -2154,6 +2343,11 @@ bool App::file_list_hit(int mx, int my, int& idx) {
 void App::toggle_swap_panes() {
     save_columns();
     swap_panes_ = !swap_panes_;
+    if (prefs.layout_custom) {
+        for (int q = 0; q < 4; ++q)
+            std::swap(prefs.panel_rect[PN_FILES][q], prefs.panel_rect[PN_MEDIA][q]);
+        prefs.save_config();
+    }
     initialize_columns();
     load_columns();
     needs_redraw = true;
@@ -2696,6 +2890,16 @@ void App::handle_events() {
     SDL_StartTextInput();
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        if (g_ui_scale != 1.0f) {
+            const float inv = 1.0f / g_ui_scale;
+            auto cv = [&](Sint32 v) { return (Sint32)std::lround(v * inv); };
+            if (e.type == SDL_MOUSEMOTION) {
+                e.motion.x = cv(e.motion.x); e.motion.y = cv(e.motion.y);
+                e.motion.xrel = cv(e.motion.xrel); e.motion.yrel = cv(e.motion.yrel);
+            } else if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) {
+                e.button.x = cv(e.button.x); e.button.y = cv(e.button.y);
+            }
+        }
         if (e.type == SDL_QUIT) { running = false; continue; }
 
         if (e.type == SDL_WINDOWEVENT) {
@@ -2716,8 +2920,8 @@ void App::handle_events() {
             }
             continue;
         }
-        if (Updater::handle_event(e)) { needs_redraw = true; continue; }
         if (settings_handle_event(e)) continue;
+        if (layout_edit_ && layout_handle_event(e)) { needs_redraw = true; continue; }
         if (playlist_dl && playlist_dl->handle_event(e, win_w, win_h)) continue;
         if (lyrics && lyrics->handle_event(e, win_w, win_h)) {
             needs_redraw = true;
@@ -2946,7 +3150,8 @@ void App::handle_events() {
                 needs_redraw = true;
                 continue;
             }
-            SDL_Rect art_rect = media_rect_.w > 0 ? media_rect_ : album_art_rect_;
+            SDL_Rect art_rect = (prefs.layout_custom && prefs.lyrics_detached) ? lyrics_rect_
+                : (media_rect_.w > 0 ? media_rect_ : album_art_rect_);
             if (mx >= art_rect.x && mx < art_rect.x + art_rect.w &&
                 my >= art_rect.y && my < art_rect.y + art_rect.h &&
                 lyrics && (!lyrics->has_timestamps() || !lyrics->config.auto_scroll)) {
@@ -2954,7 +3159,7 @@ void App::handle_events() {
                 needs_redraw = true;
                 continue;
             }
-            if (mx < sidebar_width_ && my > 28 && my < left_bottom_rect_.y) {
+            if (panel_at(mx, my) == PN_ARTISTS) {
                 int ms = std::max(0, (int)library.artists.size() - max_visible_artists);
                 artist_scroll_offset = std::clamp(artist_scroll_offset - e.wheel.y * 3, 0, ms);
             } else {
@@ -3397,16 +3602,14 @@ void App::handle_events() {
                     }
                 }
                 if (show_recommendations && recommendations_width > 0) {
-                    SDL_Rect rp = {w - recommendations_width, menu_height_,
-                                   recommendations_width,
-                                   h - menu_height_ - visualizer_height_};
+                    SDL_Rect rp = recs_rect_;
                     if (mx >= rp.x && mx < rp.x + rp.w &&
                         my >= rp.y && my < rp.y + rp.h) {
                         continue;
                     }
                 }
-                SDL_Rect ar2 = media_rect_;
-                if (mx >= ar2.x && mx < ar2.x + ar2.w && my >= ar2.y && my < ar2.y + ar2.h) {
+                int rp_id = panel_at(mx, my);
+                if (rp_id == PN_MEDIA || rp_id == PN_LYRICS) {
                     show_lyrics_context_menu = true;
                     lyrics_context_menu_pos = {mx, my};
                     if (click_sound) Mix_PlayChannel(-1, click_sound, 0);
@@ -3533,7 +3736,7 @@ void App::handle_events() {
                     }
                 }
 
-                if (std::abs(mx - sidebar_width_) <= 4 && my > menu_height_ &&
+                if (!prefs.layout_custom && std::abs(mx - sidebar_width_) <= 4 && my > menu_height_ &&
                     my < h - visualizer_height_) {
                     sidebar_drag_ = true;
                     sidebar_user_w_ = sidebar_width_;
@@ -3577,11 +3780,9 @@ void App::handle_events() {
                     continue;
                 }
 
-                SDL_Rect vr = {sidebar_width_, h - visualizer_height_,
-                               w - sidebar_width_ - recommendations_width,
-                               visualizer_height_};
+                SDL_Rect vr = vis_rect_;
                 if (mx >= vr.x && mx < vr.x + vr.w &&
-                    my >= vr.y && my < vr.y + vr.h) {
+                    my >= vr.y && my < vr.y + vr.h && panel_at(mx, my) == PN_VIS) {
                     if (visualizer) visualizer->cycle_variant(true);
                     spawn_click_effect(mx, my, THEME.search_accent);
                     continue;
@@ -3626,7 +3827,7 @@ void App::handle_events() {
                 }
                 if (consumed) { needs_redraw = true; continue; }
 
-                SDL_Rect vi = {w - 155, 6, 20, 20};
+                SDL_Rect vi = ctrl_rects.count("mute") ? ctrl_rects["mute"] : SDL_Rect{0, 0, 0, 0};
                 if (mx >= vi.x && mx < vi.x + vi.w && my >= vi.y && my < vi.y + vi.h) {
                     is_muted = !is_muted;
                     audio.set_volume(is_muted?0.0f:volume);
@@ -3652,9 +3853,10 @@ void App::handle_events() {
                     }
                     continue;
                 }
-                if (mx < sidebar_width_ && my > menu_height_ && my < left_bottom_rect_.y &&
+                if (panel_at(mx, my) == PN_ARTISTS &&
                     !point_in(swap_button_rect_, mx, my)) {
-                    int idx = ((my - menu_height_ - 25) / 20) + artist_scroll_offset;
+                    int idx = ((my - artist_rect_.y - 25) / 20) + artist_scroll_offset;
+                    if (my < artist_rect_.y + 25) idx = -1;
                     if (idx >= 0 && idx < (int)library.artists.size()) {
                         selected_artist_idx = idx;
                         scroll_offset = 0;
@@ -3665,7 +3867,7 @@ void App::handle_events() {
                         needs_redraw = true;
                     }
                 }
-                else if (int hidx = -1; file_list_hit(mx, my, hidx)) {
+                else if (int hidx = -1; panel_at(mx, my) == PN_FILES && file_list_hit(mx, my, hidx)) {
                     auto& files = get_current_files();
                     int idx = hidx;
                     if (idx >= 0 && idx < (int)files.size()) {

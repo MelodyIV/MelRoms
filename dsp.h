@@ -564,6 +564,8 @@ public:
     float bass_level() const { return bass_level_.load(); }
     float mid_level() const { return mid_level_.load(); }
     float treble_level() const { return treble_level_.load(); }
+    // Real spectrum of the most recent audio (log-spaced bands, 0..1) via Goertzel.
+    void spectrum(float* out, int bands) const;
 
     static void SDLCALL effect_callback(int chan, void* stream, int len, void* udata);
 
@@ -580,4 +582,7 @@ private:
     float bass_filter_l_ = 0.0f;
     float bass_filter_r_ = 0.0f;
     int sample_rate_ = 44100;
+    static constexpr int kRing = 4096;
+    float ring_[kRing] = {};
+    std::atomic<int> ring_pos_{0};
 };

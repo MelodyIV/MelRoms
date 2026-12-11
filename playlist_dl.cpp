@@ -617,7 +617,7 @@ void PlaylistDownloader::merge_downloaded_into_library() {
     size_t new_count = 0;
     for (auto& t : found) {
         if (existing.count(t.path)) continue;
-        std::string folder = parent_folder_name_(t.path);
+        std::string folder = "YouTube";
         t.artist = folder;
         by_folder[folder].push_back(std::move(t));
         ++new_count;
@@ -676,7 +676,7 @@ void PlaylistDownloader::merge_downloaded_into_library() {
 
     if (!playlist_name.empty()) {
         for (size_t i = 0; i < app_->library.artists.size(); ++i) {
-            if (app_->library.artists[i].name == playlist_name) {
+            if (app_->library.artists[i].name == "YouTube") {
                 app_->selected_artist_idx = (int)i;
                 app_->return_to_library = true;
                 app_->show_search = false;

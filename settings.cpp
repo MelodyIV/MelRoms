@@ -1,12 +1,32 @@
 // Settings window: immediate-mode widgets, tabbed layout, live lyrics preview.
 #include "melroms.h"
 
+// The settings window uses a flat, square look: no rounded corners anywhere.
+static inline void flat_rr(SDL_Renderer* r, SDL_Rect rc, int, SDL_Color c) { draw_fill_rect(r, rc, c); }
+#define draw_rounded_rect(...) flat_rr(__VA_ARGS__)
+
 namespace {
 
-const SDL_Color kAccent   = {114, 137, 218, 255};
-const SDL_Color kRowBg    = {18, 18, 28, 255};
-const SDL_Color kRowHover = {30, 30, 46, 255};
-const SDL_Color kDim      = {130, 130, 150, 255};
+// Refreshed from THEME every frame so the window follows the app's colours.
+SDL_Color kAccent   = {114, 137, 218, 255};
+SDL_Color kRowBg    = {18, 18, 28, 255};
+SDL_Color kRowHover = {30, 30, 46, 255};
+SDL_Color kDim      = {130, 130, 150, 255};
+
+SDL_Color tint(SDL_Color base, SDL_Color over, float t) {
+    return {(Uint8)(base.r + (over.r - base.r) * t), (Uint8)(base.g + (over.g - base.g) * t),
+            (Uint8)(base.b + (over.b - base.b) * t), 255};
+}
+SDL_Color pcol(SDL_Color a, SDL_Color b, float phase) {
+    float k = 0.5f + 0.5f * std::sin(SDL_GetTicks() / 1000.0f * 2.0f + phase);
+    return tint(a, b, k);
+}
+void refresh_palette() {
+    kAccent   = THEME.blurple;
+    kRowBg    = tint(THEME.list_bg, THEME.blurple, 0.07f);
+    kRowHover = tint(THEME.list_bg, THEME.blurple, 0.20f);
+    kDim      = tint(THEME.text_dim, THEME.text, 0.35f);
+}
 
 struct UI {
     SDL_Renderer* r;
@@ -59,26 +79,31 @@ void rgb_to_hsv(SDL_Color c, float out[3]) {
 }
 
 void header(UI& u, const char* title, bool first = false) {
-    if (!first) u.y += 12;
-    text(u, title, u.x, u.y, kAccent, 12, true);
-    draw_fill_rect(u.r, {u.x, u.y + 20, u.w, 1}, {60, 60, 85, 255});
-    u.y += 30;
-}
-
-void note(UI& u, const std::string& t) {
-    text(u, t, u.x, u.y, kDim, 12, false, u.w);
+    if (!first) u.y += 16;
+    SDL_Rect bar = {u.x, u.y, u.w, 22};
+    draw_fill_rect(u.r, bar, tint(THEME.list_bg, THEME.blurple, 0.16f));
+    draw_fill_rect(u.r, {bar.x, bar.y, 3, bar.h}, pcol(THEME.nowplaying, THEME.blurple, u.y * 0.02f));
+    text(u, title, u.x + 12, u.y + 4, THEME.col_album, 12, true);
     u.y += 22;
 }
 
+void note(UI& u, const std::string& t) {
+    text(u, t, u.x + 2, u.y + 5, kDim, 12, false, u.w);
+    u.y += 24;
+}
+
 void row_bg(UI& u, SDL_Rect row) {
-    draw_rounded_rect(u.r, row, 5, u.hit(row) ? kRowHover : kRowBg);
+    bool hov = u.hit(row);
+    draw_fill_rect(u.r, row, hov ? kRowHover : kRowBg);
+    draw_fill_rect(u.r, {row.x, row.y + row.h - 1, row.w, 1}, THEME.row_line);
+    if (hov) draw_fill_rect(u.r, {row.x, row.y, 2, row.h - 1}, pcol(THEME.nowplaying, THEME.blurple, row.y * 0.02f));
 }
 
 bool slider(UI& u, const char* label, int& v, int lo, int hi, const char* suffix = "") {
     int id = ++u.id;
     SDL_Rect row = {u.x, u.y, u.w, 30};
     row_bg(u, row);
-    text(u, label, u.x + 10, u.y + 7, THEME.text);
+    text(u, label, u.x + 12, u.y + 7, THEME.text);
     int cx = u.ctrl_x(), cw = u.x + u.w - cx - 74;
     SDL_Rect hitr = {cx - 6, u.y + 4, cw + 12, 22};
     if (u.click(hitr)) u.s.active_id = id;
@@ -91,13 +116,12 @@ bool slider(UI& u, const char* label, int& v, int lo, int hi, const char* suffix
     float t = hi > lo ? (v - lo) / (float)(hi - lo) : 0.f;
     t = std::clamp(t, 0.f, 1.f);
     int fx = (int)(t * cw);
-    draw_rounded_rect(u.r, {cx, u.y + 13, cw, 4}, 2, {45, 45, 65, 255});
-    if (fx > 0) draw_rounded_rect(u.r, {cx, u.y + 13, fx, 4}, 2, kAccent);
+    draw_fill_rect(u.r, {cx, u.y + 13, cw, 3}, THEME.border);
+    if (fx > 0) draw_gradient_v(u.r, {cx, u.y + 13, fx, 3}, pcol(THEME.nowplaying, kAccent, u.y * 0.02f), kAccent);
     bool active = u.s.active_id == id;
-    draw_filled_circle(u.r, cx + fx, u.y + 15, active ? 8 : 6,
-                       active ? SDL_Color{255, 255, 255, 255} : SDL_Color{225, 228, 250, 255});
-    text_right(u, std::to_string(v) + suffix, u.x + u.w - 10, u.y + 7, THEME.text);
-    u.y += 34;
+    draw_fill_rect(u.r, {cx + fx - 3, u.y + 8, 6, 13}, active ? SDL_Color{255, 255, 255, 255} : THEME.col_title);
+    text_right(u, std::to_string(v) + suffix, u.x + u.w - 12, u.y + 7, THEME.text);
+    u.y += 31;
     u.changed |= ch;
     return ch;
 }
@@ -105,15 +129,15 @@ bool slider(UI& u, const char* label, int& v, int lo, int hi, const char* suffix
 bool toggle(UI& u, const char* label, bool& v) {
     SDL_Rect row = {u.x, u.y, u.w, 30};
     row_bg(u, row);
-    text(u, label, u.x + 10, u.y + 7, THEME.text);
+    text(u, label, u.x + 12, u.y + 7, THEME.text);
     bool ch = false;
     if (u.click(row)) { v = !v; ch = true; }
     int cx = u.ctrl_x();
-    SDL_Rect pill = {cx, u.y + 6, 40, 18};
-    draw_rounded_rect(u.r, pill, 9, v ? kAccent : SDL_Color{55, 55, 75, 255});
-    draw_filled_circle(u.r, v ? cx + 31 : cx + 9, u.y + 15, 7, {240, 240, 250, 255});
-    text(u, v ? "On" : "Off", cx + 50, u.y + 7, v ? THEME.text : kDim);
-    u.y += 34;
+    SDL_Rect sw = {cx, u.y + 7, 34, 16};
+    draw_fill_rect(u.r, sw, v ? pcol(kAccent, THEME.nowplaying, u.y * 0.02f) : THEME.border);
+    draw_fill_rect(u.r, {v ? cx + 20 : cx + 2, u.y + 9, 12, 12}, v ? SDL_Color{255, 255, 255, 255} : THEME.text_dim);
+    text(u, v ? "On" : "Off", cx + 46, u.y + 7, v ? THEME.text : kDim);
+    u.y += 31;
     u.changed |= ch;
     return ch;
 }
@@ -123,22 +147,22 @@ bool choice(UI& u, const char* label, int& v, const std::vector<std::string>& op
     row_bg(u, row);
     text(u, label, u.x + 10, u.y + 7, THEME.text);
     int cx = u.ctrl_x();
-    int cw = u.x + u.w - cx - 10;
+    int cw = u.x + u.w - cx - 12;
     int n = (int)opts.size();
     int sw = cw / std::max(1, n);
     bool ch = false;
     for (int i = 0; i < n; ++i) {
-        SDL_Rect seg = {cx + i * sw, u.y + 4, sw - 3, 22};
+        SDL_Rect seg = {cx + i * sw, u.y + 4, sw - (i + 1 < n ? 1 : 0), 22};
         bool sel = (i == v);
         if (u.click(seg) && !sel) { v = i; ch = true; sel = true; }
-        SDL_Color bg = sel ? kAccent : (u.hit(seg) ? SDL_Color{50, 50, 72, 255} : SDL_Color{34, 34, 50, 255});
-        draw_rounded_rect(u.r, seg, 5, bg);
+        SDL_Color bg = sel ? kAccent : (u.hit(seg) ? tint(THEME.list_bg, THEME.blurple, 0.3f) : THEME.border);
+        draw_fill_rect(u.r, seg, bg);
         int tw = 0, th = 0;
         g_fonts.measure(opts[i], 12, sel, tw, th);
         text(u, opts[i], seg.x + (seg.w - tw) / 2, seg.y + 4,
              sel ? SDL_Color{255, 255, 255, 255} : THEME.text, 12, sel);
     }
-    u.y += 34;
+    u.y += 31;
     u.changed |= ch;
     return ch;
 }
@@ -162,7 +186,7 @@ bool color_pick(UI& u, const char* label, SDL_Color& c) {
     char hex[16];
     std::snprintf(hex, sizeof hex, "#%02X%02X%02X", c.r, c.g, c.b);
     text(u, hex, cx + 76, u.y + 7, kDim);
-    u.y += 34;
+    u.y += 31;
     bool ch = false;
     if (open) {
         const int ph = 104;
@@ -224,12 +248,12 @@ bool button(UI& u, const std::string& label, int bw = 200, bool danger = false) 
     SDL_Rect b = {u.x, u.y, bw, 30};
     bool hov = u.hit(b);
     SDL_Color bg = danger ? (hov ? SDL_Color{190, 60, 70, 255} : SDL_Color{140, 40, 50, 255})
-                          : (hov ? SDL_Color{110, 130, 230, 255} : SDL_Color{80, 95, 200, 255});
+                          : (hov ? THEME.button_gradient_end : THEME.button_gradient_start);
     draw_rounded_rect(u.r, b, 6, bg);
     int tw = 0, th = 0;
     g_fonts.measure(label, 13, true, tw, th);
     text(u, label, b.x + (b.w - tw) / 2, b.y + 7, {255, 255, 255, 255}, 13, true);
-    u.y += 36;
+    u.y += 40;
     return u.click(b);
 }
 
@@ -243,7 +267,7 @@ bool path_row(UI& u, const char* label, const std::string& value, SDL_Color vc) 
     text(u, value, vx, u.y + 9, hov ? SDL_Color{255, 255, 255, 255} : vc, 13, false,
          u.x + u.w - vx - 80);
     text_right(u, "Browse", u.x + u.w - 10, u.y + 9, kAccent, 12);
-    u.y += 38;
+    u.y += 35;
     return u.click(row);
 }
 
@@ -297,6 +321,8 @@ void App::close_settings() {
 }
 
 void App::apply_prefs() {
+    g_click_volume = std::clamp(prefs.click_volume, 0, 100);
+    if (click_sound) Mix_VolumeChunk(click_sound, g_click_volume * MIX_MAX_VOLUME / 100);
     prefs.art_opacity = std::clamp(prefs.art_opacity, 0, 100);
     prefs.video_opacity = std::clamp(prefs.video_opacity, 0, 100);
     if (!visualizer) return;
@@ -305,6 +331,9 @@ void App::apply_prefs() {
     visualizer->sensitivity = prefs.vis_sensitivity / 100.0f;
     visualizer->scanlines = prefs.vis_scanlines;
     visualizer->show_logo = prefs.vis_logo;
+    if (visualizer->auto_cycle != prefs.vis_auto_cycle ||
+        visualizer->auto_cycle_speed != (double)prefs.vis_cycle_seconds)
+        visualizer->reset_cycle_timer();
     visualizer->auto_cycle = prefs.vis_auto_cycle;
     visualizer->auto_cycle_speed = (double)prefs.vis_cycle_seconds;
 }
@@ -413,33 +442,41 @@ void App::draw_preferences() {
     SDL_Rect pr = {(win_w - pw) / 2, (win_h - ph) / 2, pw, ph};
     prefs_rect = pr;
 
+    refresh_palette();
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
     draw_fill_rect(renderer, {0, 0, win_w, win_h}, {0, 0, 0, 150});
-    draw_panel(renderer, pr, 12, THEME.menu_bg, {70, 70, 100, 255}, true);
+    draw_fill_rect(renderer, {pr.x + 5, pr.y + 7, pr.w, pr.h}, {0, 0, 0, 90});
+    draw_fill_rect(renderer, pr, tint(THEME.list_bg, THEME.menu_bg, 0.5f));
+    draw_outline_rect(renderer, pr, tint(THEME.border, THEME.blurple, 0.5f), 1);
 
     SDL_Rect tb = {pr.x + 1, pr.y + 1, pr.w - 2, 46};
     draw_rounded_rect(renderer, tb, 11, THEME.header_bg);
     draw_fill_rect(renderer, {tb.x, tb.y + 30, tb.w, 16}, THEME.header_bg);
-    g_fonts.render(renderer, "SETTINGS", pr.x + 20, pr.y + 13, {255, 255, 255, 255}, 17, true);
+    draw_gradient_v(renderer, {tb.x + 6, tb.y + 4, tb.w - 12, 38}, tint(THEME.header_bg, THEME.blurple, 0.25f), THEME.header_bg);
+    draw_gradient_v(renderer, {tb.x, tb.y + 45, tb.w, 1}, pcol(THEME.button_gradient_start, THEME.nowplaying, 0), pcol(THEME.button_gradient_end, THEME.blurple, 1.5f));
+    g_fonts.render(renderer, "SETTINGS", pr.x + 20, pr.y + 13, THEME.col_title, 17, true);
     SDL_Rect xr = {pr.x + pr.w - 40, pr.y + 9, 28, 28};
     bool xh = mx >= xr.x && mx < xr.x + xr.w && my >= xr.y && my < xr.y + xr.h;
-    draw_rounded_rect(renderer, xr, 6, xh ? SDL_Color{200, 60, 70, 255} : SDL_Color{50, 50, 70, 255});
+    draw_rounded_rect(renderer, xr, 6, xh ? THEME.button_gradient_end : tint(THEME.header_bg, THEME.blurple, 0.2f));
     draw_line_c(renderer, xr.x + 9, xr.y + 9, xr.x + 19, xr.y + 19, {255, 255, 255, 255});
     draw_line_c(renderer, xr.x + 19, xr.y + 9, xr.x + 9, xr.y + 19, {255, 255, 255, 255});
     if (xh && S.pressed) { S.pressed = false; close_settings(); return; }
 
     const int side_w = 170;
     SDL_Rect side = {pr.x + 1, pr.y + 47, side_w, pr.h - 48};
-    draw_fill_rect(renderer, side, {17, 17, 26, 255});
+    draw_fill_rect(renderer, side, tint(THEME.sidebar, THEME.bg, 0.4f));
+    draw_fill_rect(renderer, {side.x + side.w - 1, side.y, 1, side.h}, THEME.border);
     static const char* tabs[] = {"Library", "Appearance", "Visualizer", "Lyrics", "Shortcuts", "Theme"};
     for (int i = 0; i < 6; ++i) {
-        SDL_Rect tr = {side.x + 8, side.y + 10 + i * 42, side.w - 16, 36};
+        SDL_Rect tr = {side.x, side.y + i * 38, side.w - 1, 38};
         bool hov = mx >= tr.x && mx < tr.x + tr.w && my >= tr.y && my < tr.y + tr.h;
         bool sel = (S.tab == i);
-        if (sel) draw_rounded_rect(renderer, tr, 7, {45, 50, 90, 255});
-        else if (hov) draw_rounded_rect(renderer, tr, 7, {30, 30, 46, 255});
-        if (sel) draw_rounded_rect(renderer, {tr.x, tr.y + 6, 3, tr.h - 12}, 1, kAccent);
-        g_fonts.render(renderer, tabs[i], tr.x + 16, tr.y + 9,
+        if (sel) {
+            draw_rounded_rect(renderer, tr, 7, tint(THEME.sidebar, THEME.blurple, 0.35f));
+            draw_rounded_rect(renderer, {tr.x, tr.y + 6, 3, tr.h - 12}, 1, THEME.nowplaying);
+        } else if (hov) draw_rounded_rect(renderer, tr, 7, kRowHover);
+        draw_filled_circle(renderer, tr.x + 16, tr.y + 18, 3, sel ? THEME.nowplaying : tint(THEME.text_dim, THEME.blurple, 0.5f));
+        g_fonts.render(renderer, tabs[i], tr.x + 28, tr.y + 9,
                        sel ? SDL_Color{255, 255, 255, 255} : THEME.text, 14, sel);
         if (hov && S.pressed) {
             S.pressed = false;
@@ -505,6 +542,42 @@ void App::draw_preferences() {
         slider(u, "Video opacity", prefs.video_opacity, 0, 100, "%");
         slider(u, "Cover / video dimming", prefs.art_dim, 0, 100, "%");
         note(u, "Dimming darkens the media area; lyric dimming is under Lyrics > Background.");
+        header(u, "INTERFACE SIZE");
+        toggle(u, "Auto-scale to window size", prefs.ui_auto_scale);
+        slider(u, "Scale adjust", prefs.ui_scale, 50, 200, "%");
+        note(u, "Auto-scale enlarges the whole UI on big or maximized windows.");
+        header(u, "SOUND");
+        slider(u, "UI click volume", prefs.click_volume, 0, 100, "%");
+        header(u, "PLAYER BAR");
+        toggle(u, "Show skip buttons", prefs.show_skip);
+        slider(u, "Button size", prefs.btn_scale, 70, 160, "%");
+        toggle(u, "Show time readout", prefs.show_timer);
+        slider(u, "Time text size", prefs.timer_size, 9, 24, "px");
+        toggle(u, "Show volume control", prefs.show_volume);
+        slider(u, "Volume width", prefs.vol_width, 50, 200, "px");
+        choice(u, "Volume style", prefs.vol_style, {"Wave", "Plain"});
+        header(u, "SEEK BAR");
+        choice(u, "Style", prefs.seek_style, {"Wave", "Plain"});
+        slider(u, "Bar height", prefs.seek_height, 6, 40, "px");
+        slider(u, "Wave amplitude", prefs.seek_amp, 0, 100, "%");
+        slider(u, "Wave speed", prefs.seek_speed, 5, 200, "%");
+        toggle(u, "React to the music", prefs.seek_react);
+        toggle(u, "Custom colours", prefs.seek_custom_colors);
+        if (prefs.seek_custom_colors) {
+            SDL_Color ca = {(Uint8)(prefs.seek_rgb_a >> 16), (Uint8)(prefs.seek_rgb_a >> 8), (Uint8)prefs.seek_rgb_a, 255};
+            SDL_Color cb = {(Uint8)(prefs.seek_rgb_b >> 16), (Uint8)(prefs.seek_rgb_b >> 8), (Uint8)prefs.seek_rgb_b, 255};
+            if (color_pick(u, "Colour start", ca)) prefs.seek_rgb_a = (ca.r << 16) | (ca.g << 8) | ca.b;
+            if (color_pick(u, "Colour end", cb)) prefs.seek_rgb_b = (cb.r << 16) | (cb.g << 8) | cb.b;
+        }
+        header(u, "ANIMATION");
+        toggle(u, "Animated UI (buttons, scrollbars, hover)", prefs.ui_anim);
+        slider(u, "Animation speed", prefs.ui_anim_speed, 5, 200, "%");
+        header(u, "LAYOUT");
+        note(u, "Drag and resize every panel. Settings hides while editing.");
+        if (button(u, "Edit layout", 160)) {
+            SDL_RenderSetClipRect(renderer, nullptr);
+            close_settings(); layout_toggle_edit(); return;
+        }
         break;
     }
     case 2: {
@@ -520,9 +593,18 @@ void App::draw_preferences() {
         slider(u, "Audio sensitivity", prefs.vis_sensitivity, 20, 300, "%");
         toggle(u, "CRT scanlines", prefs.vis_scanlines);
         toggle(u, "Show logo overlay", prefs.vis_logo);
+        toggle(u, "Use as file list background", prefs.vis_background);
+        if (prefs.vis_background) slider(u, "Background opacity", prefs.vis_bg_opacity, 5, 100, "%");
         header(u, "STYLE");
         toggle(u, "Auto-cycle styles", prefs.vis_auto_cycle);
-        slider(u, "Seconds per style", prefs.vis_cycle_seconds, 3, 120, "s");
+        {
+            static const int secs[] = {5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600, 0};
+            int si = 1;
+            for (int i = 0; i < 11; ++i) if (secs[i] == prefs.vis_cycle_seconds) si = i;
+            if (choice(u, "Time per style", si,
+                       {"5s", "10s", "20s", "30s", "1m", "2m", "5m", "10m", "30m", "1h", "Permanent"}))
+                prefs.vis_cycle_seconds = secs[si];
+        }
         if (visualizer && button(u, "Next style", 160)) visualizer->cycle_variant(true);
         break;
     }
@@ -588,6 +670,13 @@ void App::draw_preferences() {
         slider(u, "Bass pulse", c.pulse, 0, 100, "%");
         slider(u, "Letter wave", c.wave, 0, 100, "%");
         slider(u, "Active line shift", c.focus_shift, 0, 60, "px");
+        slider(u, "Inactive line size", c.inactive_scale, 50, 100, "%");
+        slider(u, "Active line spread", c.active_spread, 0, 60, "px");
+        toggle(u, "Highlight pill behind active line", c.current_pill);
+        if (c.current_pill) {
+            slider(u, "Pill opacity", c.pill_opacity, 0, 100, "%");
+            slider(u, "Pill padding", c.pill_pad, 0, 40, "px");
+        }
 
         header(u, "ANIMATION & BEHAVIOR");
         toggle(u, "Smooth scrolling", c.smooth_scroll);
@@ -649,7 +738,7 @@ void App::draw_preferences() {
             text(u, shown, kb.x + (kb.w - tw) / 2, kb.y + 5,
                  waiting ? SDL_Color{255, 255, 255, 255} : THEME.text, 12, false, kb.w - 8);
             if (u.click(kb) && prefs.awaiting_action.empty()) prefs.awaiting_action = a[1];
-            u.y += 34;
+            u.y += 31;
         }
         u.y += 6;
         if (button(u, "Reset to defaults", 200, true)) {

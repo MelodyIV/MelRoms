@@ -602,36 +602,41 @@ TTF_Font* FontManager::font(int size, bool bold, bool mono) {
 void FontManager::render(SDL_Renderer* r, const std::string& text, int x, int y,
                          SDL_Color color, int size, bool bold, int max_width) {
     if (text.empty()) return;
-    TTF_Font* f = font(size, bold);
+    const float sc = g_ui_scale;
+    const int psize = std::max(1, (int)std::lround(size * sc));
+    TTF_Font* f = font(psize, bold);
     if (!f) return;
     std::string s = text;
     s.erase(std::remove(s.begin(), s.end(), '\0'), s.end());
     if (s.empty()) return;
     if (max_width > 0) {
+        const int pmax = (int)std::lround(max_width * sc);
         int tw, th;
         TTF_SizeUTF8(f, s.c_str(), &tw, &th);
-        if (tw > max_width) {
+        if (tw > pmax) {
             const std::string ell = "...";
             while (!s.empty()) {
                 std::string t = s + ell;
                 TTF_SizeUTF8(f, t.c_str(), &tw, &th);
-                if (tw <= max_width) break;
+                if (tw <= pmax) break;
                 s.pop_back();
             }
             s += ell;
         }
     }
     char keybuf[64];
-    std::snprintf(keybuf, sizeof(keybuf), "|%d|%d|%d,%d,%d", size, bold ? 1 : 0, color.r, color.g, color.b);
+    std::snprintf(keybuf, sizeof(keybuf), "|%d|%d|%d,%d,%d", psize, bold ? 1 : 0, color.r, color.g, color.b);
     std::string key = s + keybuf;
+    // snap to physical pixels so scaled text stays sharp
+    auto draw = [&](SDL_Texture* tex, int tw, int th) {
+        SDL_FRect dst = { std::round(x * sc) / sc, std::round(y * sc) / sc, tw / sc, th / sc };
+        SDL_SetTextureAlphaMod(tex, use_alpha_ ? color.a : 255);
+        SDL_RenderCopyF(r, tex, nullptr, &dst);
+    };
     auto it = text_cache_.find(key);
     if (it != text_cache_.end()) {
         const CachedText& ct = it->second;
-        if (ct.tex) {
-            SDL_Rect dst = { x, y, ct.w, ct.h };
-            SDL_SetTextureAlphaMod(ct.tex, use_alpha_ ? color.a : 255);
-            SDL_RenderCopy(r, ct.tex, nullptr, &dst);
-        }
+        if (ct.tex) draw(ct.tex, ct.w, ct.h);
         return;
     }
     SDL_Color cc = { color.r, color.g, color.b, 255 };
@@ -648,9 +653,7 @@ void FontManager::render(SDL_Renderer* r, const std::string& text, int x, int y,
     }
     CachedText ct{ tex, tw, th };
     text_cache_.emplace(std::move(key), ct);
-    SDL_Rect dst = { x, y, tw, th };
-    SDL_SetTextureAlphaMod(tex, use_alpha_ ? color.a : 255);
-    SDL_RenderCopy(r, tex, nullptr, &dst);
+    draw(tex, tw, th);
 }
 
 void FontManager::render_alpha(SDL_Renderer* r, const std::string& text, int x, int y,
@@ -662,9 +665,23 @@ void FontManager::render_alpha(SDL_Renderer* r, const std::string& text, int x, 
 }
 
 void FontManager::measure(const std::string& text, int size, bool bold, int& out_w, int& out_h) {
-    TTF_Font* f = font(size, bold);
+    const float sc = g_ui_scale;
+    TTF_Font* f = font(std::max(1, (int)std::lround(size * sc)), bold);
     if (!f) { out_w = 0; out_h = 0; return; }
-    TTF_SizeUTF8(f, text.c_str(), &out_w, &out_h);
+    int pw = 0, ph = 0;
+    TTF_SizeUTF8(f, text.c_str(), &pw, &ph);
+    out_w = (int)std::lround(pw / sc);
+    out_h = (int)std::lround(ph / sc);
+}
+
+float g_ui_scale = 1.0f;
+
+Uint32 ui_mouse_state(int* x, int* y) {
+    int px = 0, py = 0;
+    Uint32 b = (SDL_GetMouseState)(&px, &py);
+    if (x) *x = (int)std::lround(px / g_ui_scale);
+    if (y) *y = (int)std::lround(py / g_ui_scale);
+    return b;
 }
 
 void FontManager::shutdown() {

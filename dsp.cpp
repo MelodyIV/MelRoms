@@ -1022,6 +1022,29 @@ std::vector<std::shared_ptr<DSPProcessor>> DSPEngine::chain_snapshot() {
     std::lock_guard<std::mutex> lk(chain_mutex_);
     return chain_;
 }
+void DSPEngine::spectrum(float* out, int bands) const {
+    const int N = 1024;
+    float win[N];
+    int end = ring_pos_.load(std::memory_order_relaxed);
+    for (int i = 0; i < N; ++i) {
+        float hann = 0.5f - 0.5f * std::cos(2.0f * (float)M_PI * i / (N - 1));
+        win[i] = ring_[(end - N + i + kRing * 2) % kRing] * hann;
+    }
+    const float sr = (float)std::max(8000, sample_rate_);
+    for (int b = 0; b < bands; ++b) {
+        float t = bands > 1 ? b / (float)(bands - 1) : 0.0f;
+        float f = 40.0f * std::pow(14000.0f / 40.0f, t);
+        float w = 2.0f * (float)M_PI * f / sr;
+        float coeff = 2.0f * std::cos(w), s1 = 0, s2 = 0;
+        for (int i = 0; i < N; ++i) { float s = win[i] + coeff * s1 - s2; s2 = s1; s1 = s; }
+        float p = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+        float mag = std::sqrt(std::max(0.0f, p)) / (N * 0.25f);
+        // gentle tilt so highs are visible next to loud bass
+        float v = std::sqrt(mag) * (0.9f + 1.6f * t);
+        out[b] = std::clamp(v, 0.0f, 1.0f);
+    }
+}
+
 void DSPEngine::effect_callback(int, void* stream, int len, void* udata) {
     DSPEngine* self = static_cast<DSPEngine*>(udata);
     if (!self || !stream) return;
@@ -1051,6 +1074,11 @@ void DSPEngine::effect_callback(int, void* stream, int len, void* udata) {
         float m = (buf.data[frame * 2] + buf.data[frame * 2 + 1]) * (0.5f / 32768.0f);
         self->bass_mono_filter_ += bass_alpha * (m - self->bass_mono_filter_);
         self->mid_filter_ += lp2_alpha * (m - self->mid_filter_);
+        {
+            int wp = self->ring_pos_.load(std::memory_order_relaxed);
+            self->ring_[wp] = m;
+            self->ring_pos_.store((wp + 1) % kRing, std::memory_order_relaxed);
+        }
         float mid = self->mid_filter_ - self->bass_mono_filter_;
         float hi = m - self->mid_filter_;
         mid_sum += mid * mid;

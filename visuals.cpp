@@ -40,6 +40,8 @@ static void draw_text_alpha(SDL_Renderer* r, TTF_Font* font,
 
 
 
+int g_click_volume = 100;
+
 Mix_Chunk* generate_click_sound() {
     const int   rate     = 44100;
     const float duration = 0.1f;
@@ -419,12 +421,19 @@ WatchdogsVisualizer::~WatchdogsVisualizer() = default;
 
 void WatchdogsVisualizer::cycle_variant(bool clicked) {
     impl_->current_variant = (impl_->current_variant + 1) % NUM_VARIANTS;
-    if (clicked && impl_->click_sound) Mix_PlayChannel(-1, impl_->click_sound, 0);
+    if (clicked && impl_->click_sound) {
+        Mix_VolumeChunk(impl_->click_sound, g_click_volume * MIX_MAX_VOLUME / 100);
+        Mix_PlayChannel(-1, impl_->click_sound, 0);
+    }
     impl_->reset_particles();
     impl_->last_variant = -1;
+    impl_->last_cycle_time = now_seconds();
+}
+void WatchdogsVisualizer::reset_cycle_timer() {
+    impl_->last_cycle_time = now_seconds();
 }
 void WatchdogsVisualizer::update_auto_cycle() {
-    if (auto_cycle) {
+    if (auto_cycle && auto_cycle_speed > 0.0) {
         double now = now_seconds();
         if (now - impl_->last_cycle_time > auto_cycle_speed) {
             cycle_variant(false);
@@ -487,6 +496,7 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
         ? (float)std::clamp(frame_time - I.last_simulation_time, 0.001, 0.05)
         : 1.0f / 60.0f;
     I.last_simulation_time = frame_time;
+    SDL_RenderSetScale(r, 1.0f, 1.0f);
     SDL_SetRenderTarget(r, I.buffer);
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(r, 5, 5, 8, 255);
@@ -2923,6 +2933,7 @@ void WatchdogsVisualizer::draw(SDL_Renderer* r, SDL_Rect rect) {
     if (scanlines) for (int i = 0; i < H; i += 4) SDL_RenderDrawLine(r, 0, i, W, i);
 
     SDL_SetRenderTarget(r, nullptr);
+    SDL_RenderSetScale(r, g_ui_scale, g_ui_scale);
     SDL_Rect dst = {rect.x, rect.y, rect.w, rect.h};
     SDL_RenderCopy(r, I.buffer, nullptr, &dst);
 }
