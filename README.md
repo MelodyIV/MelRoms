@@ -1,3 +1,4 @@
+
 # MelRoms
 My MelRoms Music Player, ready for daily usage.
 
@@ -10,6 +11,5 @@ Artist and File list on the left and center main parts of the player.
 ASCII visualizer, changing automatically to different presets. Cut down to ~5-8% GPU usage.
  Many more features!
 
+<img width="1200" height="831" alt="Player_zQ21bn9f78" src="https://github.com/user-attachments/assets/c035534c-1418-45e4-845b-112ebc3b0268" />
 
-[<img width="1200" height="829" alt="image" src="[https://github.com/user-attachments/assets/62973427-eb08-4e4d-9757-34543d7a1c2b]" />
-](https://melody.api-minecraft.net/miku/1x7gnjgy.gif)
