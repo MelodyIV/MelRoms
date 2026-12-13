@@ -15,7 +15,7 @@
 #include <SDL2/SDL_ttf.h>
 #include <zip.h>
 #include "dsp.h"
-
+#include "deezer.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -132,8 +132,10 @@ struct Track {
     std::string thumbnail;
     std::string uploader;
     std::string source;
+    std::string deezer_track_id;
     bool play_after_download = false;
     bool is_youtube() const { return source == "youtube"; }
+    bool is_deezer() const { return source == "deezer"; }
     bool has_metadata() const { return !title.empty(); }
 };
 
@@ -162,7 +164,8 @@ namespace FileDialog {
     std::string open_file(const std::string& title,
                           const char* filter = "Media\0*.mp3;*.flac;*.m4a;*.mp4;*.wav;*.ogg;*.aiff;*.aif;*.webm\0All\0*.*\0");
     std::string save_file(const std::string& title, const char* filter,
-                          const std::string& default_name);
+                          const std::string& default_name,
+                          const std::string& default_extension = "json");
     std::string pick_folder(const std::string& title);
     void        message_box(const std::string& title, const std::string& msg, bool error=false);
     void        open_in_explorer(const std::string& path);
@@ -244,7 +247,11 @@ public:
     void prune_excluded();
     static const std::set<std::string> SUPPORTED_EXTS;
     bool select_and_update_path(SDL_Window* parent = nullptr);
-    std::vector<Track>  scan_directory(const std::string& dir);
+    std::vector<Track>  scan_directory(const std::string& dir, bool recursive = true,
+                                       bool* scan_ok = nullptr);
+    bool rebuild(const std::vector<std::string>& folders,
+                 const std::vector<std::string>& excluded_folders,
+                 bool include_root, bool recursive, int grouping);
     std::vector<Artist> organize_by_artist(const std::vector<Track>& files);
     void load_cache();
     void save_cache();
@@ -698,6 +705,11 @@ public:
     std::unordered_map<std::string, Keybind> keybinds;
     std::string config_path;
     std::string library_path;
+    std::vector<std::string> library_folders;
+    std::vector<std::string> library_excluded_folders;
+    bool library_include_root = true;
+    bool library_recursive = true;
+    int library_grouping = 0;
     std::string yt_folder;
     std::string cookies_path;
     int visualizer_fps = 60;
@@ -747,6 +759,7 @@ struct SettingsInput {
     float hsv[3] = {0, 0, 0};
     bool save_prefs = false, save_lyrics = false;
     std::string pending;
+    std::string library_status;
 };
 
 class App {
@@ -796,6 +809,14 @@ public:
     std::vector<std::pair<std::string,
                           std::function<std::shared_ptr<DSPProcessor>()>>> dsp_plugin_menu_;
 
+    DeezerClient deezer_client_;
+    std::thread deezer_preview_worker_;
+    std::atomic<bool> deezer_preview_cancel_{false};
+    std::atomic<bool> deezer_preview_ready_{false};
+    bool deezer_preview_loaded_ = false;
+    std::vector<uint8_t> deezer_preview_bytes_;
+    std::string deezer_preview_error_;
+    Track deezer_preview_track_;
     float volume = 0.75f;
     bool  is_muted = false;
     bool  is_paused = false;
@@ -836,6 +857,12 @@ public:
     std::string yt_search_query_;
     std::atomic<uint64_t> yt_search_gen_{0};
     std::unordered_map<std::string, int> yt_result_limits_;
+    std::mutex deezer_search_mutex_;
+    std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> deezer_search_threads_;
+    std::atomic<uint64_t> deezer_search_gen_{0};
+    std::string deezer_search_query_;
+    std::string deezer_search_error_;
+    std::vector<Track> deezer_search_results_;
 
     std::atomic<uint64_t> metadata_prefetch_gen_{0};
     std::atomic<bool>     metadata_prefetch_done_{false};
@@ -988,6 +1015,7 @@ public:
     void close_settings();
     bool settings_handle_event(const SDL_Event& e);
     void run_settings_action();
+    void refresh_library_view();
     void apply_prefs();
     void draw_dsp_panel();
     void draw_dsp_add_menu();

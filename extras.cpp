@@ -3113,6 +3113,18 @@ void Preferences::load_config() {
                 library_path = v.get<std::string>();
                 continue;
             }
+            if (k == "library_folders" && v.is_array()) {
+                library_folders.clear();
+                for (const auto& folder : v)
+                    if (folder.is_string()) library_folders.push_back(folder.get<std::string>());
+                continue;
+            }
+            if (k == "library_excluded_folders" && v.is_array()) {
+                library_excluded_folders.clear();
+                for (const auto& folder : v)
+                    if (folder.is_string()) library_excluded_folders.push_back(folder.get<std::string>());
+                continue;
+            }
             if (k == "cookies_path") {
                 cookies_path = v.get<std::string>();
                 continue;
@@ -3152,7 +3164,10 @@ void Preferences::load_config() {
                 if (v.is_boolean()) dst = v.get<bool>();
                 return true;
             };
-            if (geti("art_opacity", art_opacity, 0, 100) ||
+            if (geti("library_grouping", library_grouping, 0, 4) ||
+                getb("library_include_root", library_include_root) ||
+                getb("library_recursive", library_recursive) ||
+                geti("art_opacity", art_opacity, 0, 100) ||
                 geti("video_opacity", video_opacity, 0, 100) ||
                 geti("art_dim", art_dim, 0, 100) ||
                 geti("vis_opacity", vis_opacity, 0, 100) ||
@@ -3208,6 +3223,11 @@ void Preferences::save_config() {
         }
         if (!yt_folder.empty())      j["youtube_download_folder"] = yt_folder;
         if (!library_path.empty())   j["library_path"] = library_path;
+        j["library_folders"] = library_folders;
+        j["library_excluded_folders"] = library_excluded_folders;
+        j["library_include_root"] = library_include_root;
+        j["library_recursive"] = library_recursive;
+        j["library_grouping"] = library_grouping;
         if (!cookies_path.empty())   j["cookies_path"] = cookies_path;
         j["visualizer_fps"] = visualizer_fps;
         j["art_opacity"] = art_opacity; j["video_opacity"] = video_opacity;

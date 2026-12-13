@@ -338,15 +338,81 @@ void App::apply_prefs() {
     visualizer->auto_cycle_speed = (double)prefs.vis_cycle_seconds;
 }
 
+void App::refresh_library_view() {
+    std::string selected;
+    if (selected_artist_idx >= 0 && selected_artist_idx < (int)library.artists.size())
+        selected = library.artists[selected_artist_idx].name;
+    ++metadata_prefetch_gen_;
+    if (!library.rebuild(prefs.library_folders, prefs.library_excluded_folders, prefs.library_include_root,
+                         prefs.library_recursive, prefs.library_grouping)) {
+        sui_.library_status = "A source folder is unavailable; the current library was kept.";
+        return;
+    }
+    selected_artist_idx = 0;
+    for (size_t i = 0; i < library.artists.size(); ++i)
+        if (library.artists[i].name == selected) {
+            selected_artist_idx = static_cast<int>(i);
+            break;
+        }
+    artist_scroll_offset = 0;
+    invalidate_current_files();
+    start_metadata_prefetch();
+    sui_.library_status = "Library refreshed. Your files were not moved or changed.";
+}
+
 void App::run_settings_action() {
     std::string act = sui_.pending;
     sui_.pending.clear();
     if (act == "library") {
-        if (library.select_and_update_path(window)) {
-            prefs.library_path = library.base_path;
+        std::string folder = FileDialog::pick_folder("Select Music Library Folder");
+        if (!folder.empty()) {
+            prefs.library_path = folder;
+            library.base_path = folder;
             prefs.save_config();
-            invalidate_current_files();
-            start_metadata_prefetch();
+            refresh_library_view();
+        }
+    } else if (act == "library_add") {
+        std::string folder = FileDialog::pick_folder("Add Music Folder");
+        if (!folder.empty()) {
+            auto it = std::find_if(prefs.library_folders.begin(), prefs.library_folders.end(),
+                [&](const std::string& existing) { return to_lower(existing) == to_lower(folder); });
+            if (it == prefs.library_folders.end()) {
+                prefs.library_folders.push_back(folder);
+                prefs.save_config();
+                refresh_library_view();
+            } else {
+                sui_.library_status = "That folder is already in the source list.";
+            }
+        }
+    } else if (act == "library_exclude") {
+        std::string folder = FileDialog::pick_folder("Exclude Music Folder");
+        if (!folder.empty()) {
+            auto it = std::find_if(prefs.library_excluded_folders.begin(), prefs.library_excluded_folders.end(),
+                [&](const std::string& existing) { return to_lower(existing) == to_lower(folder); });
+            if (it == prefs.library_excluded_folders.end()) {
+                prefs.library_excluded_folders.push_back(folder);
+                prefs.save_config();
+                refresh_library_view();
+            } else {
+                sui_.library_status = "That folder is already excluded.";
+            }
+        }
+    } else if (act.rfind("library_unexclude:", 0) == 0) {
+        size_t index = static_cast<size_t>(std::stoul(act.substr(18)));
+        if (index < prefs.library_excluded_folders.size()) {
+            prefs.library_excluded_folders.erase(prefs.library_excluded_folders.begin() + index);
+            prefs.save_config();
+            refresh_library_view();
+        }
+    } else if (act == "library_refresh") {
+        prefs.save_config();
+        refresh_library_view();
+    } else if (act.rfind("library_remove:", 0) == 0) {
+        size_t index = static_cast<size_t>(std::stoul(act.substr(15)));
+        if (index < prefs.library_folders.size()) {
+            prefs.library_folders.erase(prefs.library_folders.begin() + index);
+            prefs.save_config();
+            refresh_library_view();
         }
     } else if (act == "yt") {
         std::string folder = FileDialog::pick_folder("Select YouTube Download Folder");
@@ -522,7 +588,44 @@ void App::draw_preferences() {
         header(u, "MUSIC LIBRARY", true);
         std::string lib = library.base_path.empty() ? "Not set" : library.base_path;
         if (path_row(u, "Library folder", lib, THEME.text)) S.pending = "library";
-        note(u, "Changing the folder rescans your music and updates the lists.");
+        if (toggle(u, "Include primary library folder", prefs.library_include_root))
+            S.pending = "library_refresh";
+        if (toggle(u, "Include subfolders", prefs.library_recursive))
+            S.pending = "library_refresh";
+        if (choice(u, "Group sidebar by", prefs.library_grouping,
+                   {"Top", "Source", "Folder", "Tag", "All"}))
+            S.pending = "library_refresh";
+        note(u, "Top: original layout. Folder: immediate parent. Tag: embedded artist.");
+        header(u, "ADDITIONAL SOURCE FOLDERS");
+        note(u, "Add folders anywhere. Overlapping sources do not duplicate tracks.");
+        for (size_t i = 0; i < prefs.library_folders.size(); ++i) {
+            SDL_Rect row = {u.x, u.y, u.w, 30};
+            row_bg(u, row);
+            text(u, prefs.library_folders[i], row.x + 10, row.y + 7, THEME.text, 12, false,
+                 std::max(1, row.w - 95));
+            SDL_Rect remove = {row.x + row.w - 78, row.y + 3, 70, 24};
+            draw_fill_rect(renderer, remove, u.hit(remove) ? kRowHover : THEME.border);
+            text(u, "Remove", remove.x + 10, remove.y + 5, THEME.text, 12);
+            if (u.click(remove)) S.pending = "library_remove:" + std::to_string(i);
+            u.y += 31;
+        }
+        if (button(u, "Add folder", 160)) S.pending = "library_add";
+        header(u, "EXCLUDED FOLDERS");
+        note(u, "Exclude a folder and everything under it from the music sources.");
+        for (size_t i = 0; i < prefs.library_excluded_folders.size(); ++i) {
+            SDL_Rect row = {u.x, u.y, u.w, 30};
+            row_bg(u, row);
+            text(u, prefs.library_excluded_folders[i], row.x + 10, row.y + 7, THEME.text, 12, false,
+                 std::max(1, row.w - 95));
+            SDL_Rect remove = {row.x + row.w - 78, row.y + 3, 70, 24};
+            draw_fill_rect(renderer, remove, u.hit(remove) ? kRowHover : THEME.border);
+            text(u, "Remove", remove.x + 10, remove.y + 5, THEME.text, 12);
+            if (u.click(remove)) S.pending = "library_unexclude:" + std::to_string(i);
+            u.y += 31;
+        }
+        if (button(u, "Exclude folder", 160)) S.pending = "library_exclude";
+        if (button(u, "Refresh library", 160)) S.pending = "library_refresh";
+        if (!S.library_status.empty()) note(u, S.library_status);
         header(u, "DOWNLOADS");
         std::string yt = youtube.download_folder().empty() ? "Not set"
                                                           : youtube.download_folder().string();
@@ -534,6 +637,10 @@ void App::draw_preferences() {
         else { ck = prefs.cookies_path; cc = {140, 220, 140, 255}; }
         if (path_row(u, "YouTube cookies file", ck, cc)) S.pending = "cookies";
         note(u, "Cookies let yt-dlp access age-restricted or members-only videos.");
+
+        header(u, "DEEZER PREVIEWS");
+        note(u, "Search results include Deezer previews. No account is needed.");
+        note(u, "Right-click a playing Deezer result to save its preview.");
         break;
     }
     case 1: {
